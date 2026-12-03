@@ -80,6 +80,8 @@ impl Compiler<'_> {
             captures: Vec::new(),
             locals: Vec::new(),
             continuation_cells: Vec::new(),
+            typed: None,
+            scalar: false,
         });
         id
     }
@@ -163,6 +165,23 @@ impl Compiler<'_> {
                     _ => {}
                 }
             }
+            function.typed = crate::vm::typed::Candidate::lower(function);
+            function.scalar = function.slots <= 16
+                && !function.rest
+                && function.captures.is_empty()
+                && function.code.iter().all(|op| {
+                    matches!(
+                        op,
+                        Op::Constant(..)
+                            | Op::Move(..)
+                            | Op::Global(..)
+                            | Op::Numeric(..)
+                            | Op::Jump(..)
+                            | Op::JumpFalse(..)
+                            | Op::JumpTrue(..)
+                            | Op::Return(..)
+                    )
+                });
         }
     }
 

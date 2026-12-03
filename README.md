@@ -49,6 +49,14 @@ the engine. An optional bytecode instruction limit bounds VM dispatches per
 entry, leaving the work inside individual primitives and host calls outside
 that limit.
 
+For the runtime-loaded engine, eligible loops can specialize to compact
+bytecode after checking their argument and capture types. The typed executor
+uses unboxed integers, combines adjacent instructions, and executes every
+loop iteration. A small integer vector can use a compact buffer when the loop
+cannot expose its intermediate representation. Writes are copied back even
+when a later operation raises an error. The general VM handles unsupported
+types, closures with mutable state, and calls with an instruction limit.
+
 ## Compiling to Rust
 
 For scripts known at build time, the native emitter produces a Rust module
@@ -103,7 +111,46 @@ The current bytecode compiler uses direct register operands, shared exact
 arithmetic, capture analysis, same-closure tail dispatch, and a register loop
 for common instructions.
 
-### December 3, 2026 comparison
+### Runtime-loaded comparison
+
+The harness passed source text to each engine. Cold timings include engine
+creation, source loading, and the first checked call. Warm timings reuse the
+loaded procedure. The release builds ran on logical CPU 8 of an AMD Ryzen
+Threadripper 9970X using Rust 1.100.0. Each value is the median of three rounds,
+with 25 samples and 16 warmup batches per round. Stak used one round of five
+samples. The published rounds rotated engine order. Some rounds had substantial
+host contention, visible in the raw samples.
+
+**Published workloads.** The previous runtime was commit `6b4e09f`. The fastest
+peer column considers all ten other adapters.
+
+| Workload | Previous warm | Current warm | Speedup | Fastest peer warm |
+| --- | ---: | ---: | ---: | ---: |
+| dispatch | 31.2 ns | **19.8 ns** | 1.58× | 32.4 ns (Starlark) |
+| arithmetic | 371.09 µs | 156.92 µs | 2.36× | 101.92 µs (Chez) |
+| histogram | 260.32 µs | 76.67 µs | 3.40× | 34.35 µs (LuaJIT) |
+| host-calls | 88.98 µs | 34.07 µs | 2.61× | 26.89 µs (Chez) |
+
+The current runtime led warm dispatch at both the median and p95. It also
+led cold dispatch (1.11 µs) and cold host calls (40.64 µs). Lua 5.4 led cold
+arithmetic (137.01 µs versus 158.30 µs), and LuaJIT led cold histogram
+(72.46 µs versus 91.61 µs).
+
+**Portable Scheme variants.** Each adapter used the same Scheme source.
+The Rust rounds were rerun after the peer rounds with the final VM.
+
+| Workload | Current warm | Fastest peer warm |
+| --- | ---: | ---: |
+| dispatch | **65.1 ns** | 110.8 ns (Chez) |
+| arithmetic | 201.74 µs | 92.72 µs (Chez) |
+| histogram | 132.62 µs | 82.56 µs (Chez) |
+| host-calls | **34.74 µs** | 43.25 µs (Chez) |
+
+The current runtime led all four cold medians among these Scheme adapters.
+[Raw runtime measurements](bench/results-2026-12-03-runtime.jsonl) include
+all samples, checksums, and per-round summaries.
+
+### Earlier prepared Rust comparison
 
 Release binaries ran on logical CPU 8 of an AMD Ryzen Threadripper 9970X
 using Rust 1.100.0. The tables show medians of three rotated rounds with 25
@@ -145,7 +192,9 @@ prepared first calls and build time.
 
 The Rust tests exercise tail calls, shared closure state, repeated continuation
 invocation, macro bindings, multiple values, heap collection, mutable packed
-lists, and agreement between optimized and interpreted loops. The benchmark
+lists, and agreement between optimized and interpreted loops. They also check
+flonum fallback and that overflow or an invalid vector index preserves effects
+already performed by typed bytecode. The benchmark
 grader passed all 27 held-back cases for the reference transfer ledger and all
 513 cases for 19 archived Scheme ledger submissions previously accepted by the
 existing Scheme adapters. Before timing, the prepared runner compared outputs

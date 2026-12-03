@@ -1,3 +1,5 @@
+pub(crate) mod typed;
+
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicU32, Ordering},
@@ -50,7 +52,7 @@ impl Value {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Procedure(Value);
+pub struct Procedure(Value, Option<Index>);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Operand {
@@ -91,6 +93,8 @@ pub(crate) struct Function {
     pub(crate) captures: Vec<(Reg, Reg, bool)>,
     pub(crate) locals: Vec<Reg>,
     pub(crate) continuation_cells: Vec<Reg>,
+    pub(crate) typed: Option<typed::Candidate>,
+    pub(crate) scalar: bool,
 }
 
 pub(crate) enum Object {
@@ -285,12 +289,17 @@ impl Engine {
                 .ok_or_else(|| Error::new(format!("unbound procedure: {name}")))?,
         };
         match value {
-            Value::Primitive(_) => Ok(Procedure(value)),
+            Value::Primitive(_) => Ok(Procedure(value, None)),
             Value::Object(_) => match self.object(value)? {
-                Object::Closure(..)
-                | Object::Host(_)
-                | Object::HostI32(_)
-                | Object::Continuation(_) => Ok(Procedure(value)),
+                Object::Closure(function, _) => Ok(Procedure(
+                    value,
+                    self.functions[*function as usize]
+                        .scalar
+                        .then_some(*function),
+                )),
+                Object::Host(_) | Object::HostI32(_) | Object::Continuation(_) => {
+                    Ok(Procedure(value, None))
+                }
                 _ => Err(Error::new("expected a procedure")),
             },
             _ => Err(Error::new("expected a procedure")),
@@ -298,6 +307,12 @@ impl Engine {
     }
 
     pub fn call(&mut self, procedure: Procedure, args: &[Value]) -> Result<Value> {
+        if self.instruction_limit.is_none()
+            && let Some(function) = procedure.1
+        {
+            self.object_index(procedure.0)?;
+            return self.call_scalar(function, args);
+        }
         let mut applied = Vec::new();
         let mut callee = self.callee(procedure.0)?;
         let mut inputs = args;
@@ -327,6 +342,8 @@ impl Engine {
                         captures: Vec::new(),
                         locals: Vec::new(),
                         continuation_cells: Vec::new(),
+                        typed: None,
+                        scalar: false,
                     });
                     id
                 });
@@ -376,6 +393,8 @@ impl Engine {
                 captures: Vec::new(),
                 locals: Vec::new(),
                 continuation_cells: Vec::new(),
+                typed: None,
+                scalar: false,
             });
             id
         })
@@ -383,6 +402,11 @@ impl Engine {
 
     /// Build transient inputs and call a procedure returning an exact integer.
     pub fn call_i32_list(&mut self, procedure: Procedure, n: i32, items: &[i32]) -> Result<i64> {
+        if items.is_empty() && procedure.1.is_some() && self.instruction_limit.is_none() {
+            return self
+                .call(procedure, &[Value::Integer(i64::from(n)), Value::Nil])?
+                .as_integer();
+        }
         self.call_with_temporary_heap(|vm| {
             let list = vm.packed_list(items);
             vm.call(procedure, &[Value::Integer(i64::from(n)), list])?
@@ -803,6 +827,47 @@ impl Engine {
         }
     }
 
+    fn call_scalar(&self, function: Index, args: &[Value]) -> Result<Value> {
+        let definition = &self.functions[function as usize];
+        if args.len() != usize::from(definition.arity) {
+            return Err(Error::new("wrong number of arguments"));
+        }
+        let mut registers = [Value::Unspecified; 16];
+        registers[..args.len()].copy_from_slice(args);
+        let mut pc = 0;
+        loop {
+            let read = |operand| match operand {
+                Operand::Register(reg) => registers[usize::from(reg)],
+                Operand::Integer(n) => Value::Integer(i64::from(n)),
+                Operand::Binding(_) => unreachable!(),
+            };
+            match definition.code[pc] {
+                Op::Constant(out, value) => registers[usize::from(out)] = value,
+                Op::Move(out, input) => registers[usize::from(out)] = registers[usize::from(input)],
+                Op::Global(out, slot) => registers[usize::from(out)] = self.global(slot)?,
+                Op::Numeric(out, p, a, b) => {
+                    registers[usize::from(out)] = primitives::arithmetic(p, read(a), read(b))?;
+                }
+                Op::Jump(target) => {
+                    pc = target;
+                    continue;
+                }
+                Op::JumpFalse(reg, target) if !registers[usize::from(reg)].truthy() => {
+                    pc = target;
+                    continue;
+                }
+                Op::JumpTrue(reg, target) if registers[usize::from(reg)].truthy() => {
+                    pc = target;
+                    continue;
+                }
+                Op::JumpFalse(..) | Op::JumpTrue(..) => {}
+                Op::Return(reg) => return Ok(registers[usize::from(reg)]),
+                _ => unreachable!("non-scalar instruction in scalar procedure"),
+            }
+            pc += 1;
+        }
+    }
+
     fn closure_reference(&self, index: Index) -> ObjectRef {
         ObjectRef {
             owner: self.owner,
@@ -1019,6 +1084,15 @@ impl Engine {
         let mut args = Vec::new();
         let mut remaining = self.instruction_limit.unwrap_or(u64::MAX);
         loop {
+            if let Some(value) = typed::try_run(self, frame) {
+                let value = value?;
+                let Some(caller) = self.unwind(frame, value) else {
+                    return Ok(value);
+                };
+                frame = caller;
+                slots = self.functions[frame.function as usize].slots as usize;
+                continue;
+            }
             if let Some(value) = self.run_registers(&mut frame, &mut remaining) {
                 let Some(caller) = self.unwind(frame, value) else {
                     return Ok(value);
@@ -1181,6 +1255,12 @@ impl Engine {
                         inputs = &applied;
                     }
                     let value = match callee {
+                        Callee::Scheme(function, _)
+                            if self.instruction_limit.is_none()
+                                && self.functions[function as usize].scalar =>
+                        {
+                            self.call_scalar(function, inputs)?
+                        }
                         Callee::Scheme(..) | Callee::Primitive(Primitive::CallWithValues) => {
                             args.clear();
                             args.extend_from_slice(inputs);
