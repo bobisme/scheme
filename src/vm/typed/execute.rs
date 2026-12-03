@@ -2,7 +2,7 @@ use super::super::{Index, Object, PACKED_END, PACKED_PAIR, Value};
 use super::{Candidate, Code, Inst, Kind, LANES, Plan};
 use crate::{Error, Result, primitives};
 
-#[inline]
+#[inline(always)]
 fn combine_integers(op: u32, a: i64, b: i64, reversed: bool) -> Result<i64> {
     match op {
         0 => a.checked_add(b),
@@ -13,35 +13,45 @@ fn combine_integers(op: u32, a: i64, b: i64, reversed: bool) -> Result<i64> {
     .ok_or_else(overflow)
 }
 
-pub(super) struct Divisor {
-    value: i64,
-    reciprocal: u64,
+pub(super) enum Divisor {
+    PowerOfTwo(i64),
+    Reciprocal { value: i64, multiplier: u64 },
+    General(i64),
 }
 
 impl Divisor {
     pub(super) fn new(value: i64) -> Self {
-        let reciprocal = if (2..=i64::from(u32::MAX)).contains(&value) {
-            u64::MAX / value as u64 + 1
+        if value > 0 && value & (value - 1) == 0 {
+            Self::PowerOfTwo(value - 1)
+        } else if (2..=i64::from(u32::MAX)).contains(&value) {
+            Self::Reciprocal {
+                value,
+                multiplier: u64::MAX / value as u64 + 1,
+            }
         } else {
-            0
-        };
-        Self { value, reciprocal }
+            Self::General(value)
+        }
     }
 
     #[inline]
     pub(super) fn remainder(&self, number: i64, floor: bool) -> Result<i64> {
-        if self.value > 0 && (number >= 0 || floor) && self.value & (self.value - 1) == 0 {
-            return Ok(number & (self.value - 1));
-        }
-        if self.reciprocal != 0 && (0..=i64::from(u32::MAX)).contains(&number) {
-            // Direct remainder for a u32 dividend using a u64 reciprocal.
-            let low = self.reciprocal.wrapping_mul(number as u64);
-            return Ok(((u128::from(low) * self.value as u128) >> 64) as i64);
-        }
+        let divisor = match *self {
+            Self::PowerOfTwo(mask) if number >= 0 || floor => return Ok(number & mask),
+            Self::PowerOfTwo(mask) => mask + 1,
+            Self::Reciprocal { value, multiplier } => {
+                if (0..=i64::from(u32::MAX)).contains(&number) {
+                    // Direct remainder for a u32 dividend using a u64 reciprocal.
+                    let low = multiplier.wrapping_mul(number as u64);
+                    return Ok(((u128::from(low) * value as u128) >> 64) as i64);
+                }
+                value
+            }
+            Self::General(value) => value,
+        };
         if floor {
-            primitives::floor_rem(number, self.value)
+            primitives::floor_rem(number, divisor)
         } else {
-            primitives::trunc_rem(number, self.value)
+            primitives::trunc_rem(number, divisor)
         }
     }
 }
@@ -67,7 +77,10 @@ pub(super) fn execute<'a, const EFFECTS: bool, const VECTOR: bool>(
         objects,
         packed,
         divisors: &divisors,
-        vector,
+        vector: vector.unwrap_or(VectorBuffer {
+            values: &mut [],
+            writable: false,
+        }),
         pairs: &plan.pairs,
     };
     let mut pc = if let Some(trace) = &plan.trace {
@@ -136,7 +149,7 @@ struct Heap<'a> {
     objects: &'a mut [Object],
     packed: &'a [i64],
     divisors: &'a [Divisor],
-    vector: Option<VectorBuffer<'a>>,
+    vector: VectorBuffer<'a>,
     pairs: &'a [[Inst; 2]],
 }
 
@@ -187,22 +200,33 @@ impl Trace {
         if test.code != Code::CompareBranch {
             return None;
         }
-        let tail = rest
+        let target = (test.extra >> 4) as usize;
+        let (fallthrough, taken) = rest.split_at_checked(target.checked_sub(1)?)?;
+        Self::from_edge(test, fallthrough).or_else(|| {
+            // The taken edge can also be the loop body. Invert the test and
+            // send the exit to the original fallthrough instruction.
+            let reversed = Inst {
+                extra: 16 | ((test.extra & 15) ^ 1),
+                ..test
+            };
+            Self::from_edge(reversed, taken)
+        })
+    }
+
+    fn from_edge(test: Inst, block: &[Inst]) -> Option<Self> {
+        let (tail, &recur) = block
             .iter()
-            .position(|op| !op.writes_output() || op.code == Code::CompareBranch)?;
-        if !(1..=6).contains(&tail) || test.extra as usize >> 4 <= tail + 1 {
-            return None;
-        }
-        let recur = rest[tail];
-        if !matches!(
-            recur.code,
-            Code::TailZero | Code::TailOne | Code::TailTwo | Code::TailThree
-        ) {
-            return None;
-        }
-        Some(Self {
+            .enumerate()
+            .take(7)
+            .find(|(_, op)| !op.writes_output() || op.code == Code::CompareBranch)?;
+        (tail > 0
+            && matches!(
+                recur.code,
+                Code::TailZero | Code::TailOne | Code::TailTwo | Code::TailThree
+            ))
+        .then(|| Self {
             test,
-            body: rest[..tail].into(),
+            body: block[..tail].into(),
             recur,
         })
     }
@@ -235,15 +259,28 @@ impl Trace {
             if let Some(exit) = branch(self.test, regs) {
                 return Ok(exit);
             }
-            for inst in block {
-                step::<EFFECTS, VECTOR>(inst, regs, heap)?;
+            step::<EFFECTS, VECTOR>(block[0], regs, heap)?;
+            if N > 1 {
+                step::<EFFECTS, VECTOR>(block[1], regs, heap)?;
+            }
+            if N > 2 {
+                step::<EFFECTS, VECTOR>(block[2], regs, heap)?;
+            }
+            if N > 3 {
+                step::<EFFECTS, VECTOR>(block[3], regs, heap)?;
+            }
+            if N > 4 {
+                step::<EFFECTS, VECTOR>(block[4], regs, heap)?;
+            }
+            if N > 5 {
+                step::<EFFECTS, VECTOR>(block[5], regs, heap)?;
             }
             backedge(self.recur, 0, regs);
         }
     }
 }
 
-#[inline]
+#[inline(always)]
 fn step<const EFFECTS: bool, const VECTOR: bool>(
     inst: Inst,
     registers: &mut [i64; LANES],
@@ -268,14 +305,17 @@ fn step<const EFFECTS: bool, const VECTOR: bool>(
     } = heap;
     let value = match code {
         Code::Move => left,
-        Code::Add
-        | Code::Sub
-        | Code::Mul
-        | Code::Mod
-        | Code::Rem
-        | Code::FastMod
-        | Code::FastRem
-        | Code::MultiplyAdd => arithmetic(inst, left, right, registers, divisors)?,
+        Code::Add => left.checked_add(right).ok_or_else(overflow)?,
+        Code::Sub => left.checked_sub(right).ok_or_else(overflow)?,
+        Code::Mul => left.checked_mul(right).ok_or_else(overflow)?,
+        Code::Mod => primitives::floor_rem(left, right)?,
+        Code::Rem => primitives::trunc_rem(left, right)?,
+        Code::FastMod => divisors[extra as usize].remainder(left, true)?,
+        Code::FastRem => divisors[extra as usize].remainder(left, false)?,
+        Code::MultiplyAdd => left
+            .checked_mul(right)
+            .and_then(|product| product.checked_add(registers[extra as usize]))
+            .ok_or_else(overflow)?,
         Code::ScaledReduce => {
             let mixed = left
                 .checked_mul(right)
@@ -319,33 +359,30 @@ fn step<const EFFECTS: bool, const VECTOR: bool>(
             }
         }
         Code::Car | Code::Cdr => return Err(Error::new("expected a pair")),
-        Code::VectorRef | Code::VectorSet | Code::VectorUpdate if VECTOR => {
+        Code::VectorRef if VECTOR => *buffer_slot(vector, right)?,
+        Code::VectorSet if VECTOR => {
             let index =
                 usize::try_from(right).map_err(|_| Error::new("expected a nonnegative index"))?;
-            let vector = vector.as_mut().unwrap();
-            if code == Code::VectorSet && !vector.writable {
+            if !vector.writable {
                 return Err(Error::new("expected a mutable vector"));
             }
             let Some(slot) = vector.values.get_mut(index) else {
                 return Err(Error::new("vector index out of range"));
             };
-            match code {
-                Code::VectorRef => *slot,
-                Code::VectorSet => {
-                    *slot = registers[extra as usize];
-                    0
-                }
-                _ => {
-                    let operand = registers[(extra & 255) as usize];
-                    let result =
-                        combine_integers((extra >> 8) & 3, *slot, operand, extra & (1 << 10) != 0)?;
-                    if !vector.writable {
-                        return Err(Error::new("expected a mutable vector"));
-                    }
-                    *slot = result;
-                    0
-                }
+            *slot = registers[extra as usize];
+            0
+        }
+        Code::VectorUpdate if VECTOR => {
+            let writable = vector.writable;
+            let slot = buffer_slot(vector, right)?;
+            let operand = registers[(extra & 255) as usize];
+            let result =
+                combine_integers((extra >> 8) & 3, *slot, operand, extra & (1 << 10) != 0)?;
+            if !writable {
+                return Err(Error::new("expected a mutable vector"));
             }
+            *slot = result;
+            0
         }
         Code::VectorRef => {
             if !EFFECTS {
@@ -427,6 +464,25 @@ fn step<const EFFECTS: bool, const VECTOR: bool>(
     };
     registers[usize::from(out)] = value;
     Ok(())
+}
+
+#[inline(always)]
+fn buffer_slot<'a>(vector: &'a mut VectorBuffer<'_>, index: i64) -> Result<&'a mut i64> {
+    // Negative indices are above the largest possible slice index after this cast.
+    let offset = usize::try_from(index as u64).unwrap_or(usize::MAX);
+    vector
+        .values
+        .get_mut(offset)
+        .ok_or_else(|| vector_index(index))
+}
+
+#[cold]
+fn vector_index(index: i64) -> Error {
+    if usize::try_from(index).is_err() {
+        Error::new("expected a nonnegative index")
+    } else {
+        Error::new("vector index out of range")
+    }
 }
 
 #[inline(always)]

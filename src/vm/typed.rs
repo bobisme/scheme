@@ -509,6 +509,32 @@ mod tests {
     use crate::primitives;
 
     #[test]
+    fn loop_trace_can_follow_either_branch_edge() {
+        for body in [
+            "(if (zero? i) total (go (- i 1) (+ total i)))",
+            "(if (> i 0) (go (- i 1) (+ total i)) total)",
+        ] {
+            let mut vm = Engine::new();
+            let source = format!("(define (run count) (let go ((i count) (total 0)) {body}))");
+            vm.eval(&source).unwrap();
+            let run = vm.procedure("run").unwrap();
+            for (count, expected) in [(0, 0), (1, 1), (10, 55)] {
+                assert_eq!(
+                    vm.call(run, &[Value::Integer(count)]).unwrap(),
+                    Value::Integer(expected)
+                );
+            }
+            assert!(vm.functions.iter().any(|function| {
+                function
+                    .typed
+                    .as_ref()
+                    .and_then(|candidate| candidate.plan.as_ref())
+                    .is_some_and(|plan| plan.trace.is_some())
+            }));
+        }
+    }
+
+    #[test]
     fn checked_loop_plan_and_fuelled_interpreter_agree() {
         let mut vm = Engine::new();
         vm.eval(
@@ -655,5 +681,12 @@ mod tests {
                 .is_some_and(|p| p.vector.is_some())
         }));
         assert_eq!(vm.eval("(vector-ref vec 1)").unwrap(), Value::Integer(24));
+        let negative = vm.call_i32_list(run, 0, &[1, -1]).unwrap_err();
+        assert!(
+            negative
+                .to_string()
+                .contains("expected a nonnegative index")
+        );
+        assert_eq!(vm.eval("(vector-ref vec 1)").unwrap(), Value::Integer(31));
     }
 }

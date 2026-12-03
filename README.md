@@ -52,10 +52,12 @@ that limit.
 For the runtime-loaded engine, eligible loops can specialize to compact
 bytecode after checking their argument and capture types. The typed executor
 uses unboxed integers, combines adjacent instructions, and executes every
-loop iteration. A small integer vector can use a compact buffer when the loop
-cannot expose its intermediate representation. Writes are copied back even
-when a later operation raises an error. The general VM handles unsupported
-types, closures with mutable state, and calls with an instruction limit.
+loop iteration. Short straight-line traces use unrolled dispatch, with a
+conditional exit on either branch edge. A small integer vector can use a
+compact buffer when the loop cannot expose its intermediate representation.
+Writes are copied back even when a later operation raises an error. The
+general VM handles unsupported types, closures with mutable state, and calls
+with an instruction limit.
 
 ## Compiling to Rust
 
@@ -118,37 +120,45 @@ creation, source loading, and the first checked call. Warm timings reuse the
 loaded procedure. The release builds ran on logical CPU 8 of an AMD Ryzen
 Threadripper 9970X using Rust 1.100.0. Each value is the median of three rounds,
 with 25 samples and 16 warmup batches per round. Stak used one round of five
-samples. The published rounds rotated engine order. Some rounds had substantial
-host contention, visible in the raw samples.
+samples. Both suites rotated engine order. Some rounds had substantial host
+contention, visible in the raw samples.
 
-**Published workloads.** The previous runtime was commit `6b4e09f`. The fastest
+**Published workloads.** The previous runtime was commit `b34594e`. The fastest
 peer column considers all ten other adapters.
 
-| Workload | Previous warm | Current warm | Speedup | Fastest peer warm |
+| Workload | Previous warm | Current warm | Fastest peer warm | Current cold |
 | --- | ---: | ---: | ---: | ---: |
-| dispatch | 31.2 ns | **19.8 ns** | 1.58× | 32.4 ns (Starlark) |
-| arithmetic | 371.09 µs | 156.92 µs | 2.36× | 101.92 µs (Chez) |
-| histogram | 260.32 µs | 76.67 µs | 3.40× | 34.35 µs (LuaJIT) |
-| host-calls | 88.98 µs | 34.07 µs | 2.61× | 26.89 µs (Chez) |
+| dispatch | 18.4 ns | **19.1 ns** | 56.3 ns (Starlark) | 1.14 µs |
+| arithmetic | 134.25 µs | **50.89 µs** | 95.26 µs (Chez) | 56.19 µs |
+| histogram | 77.57 µs | **30.95 µs** | 53.27 µs (Chez) | 47.62 µs |
+| host-calls | 35.03 µs | **18.80 µs** | 27.23 µs (Chez) | 25.64 µs |
 
-The current runtime led warm dispatch at both the median and p95. It also
-led cold dispatch (1.11 µs) and cold host calls (40.64 µs). Lua 5.4 led cold
-arithmetic (137.01 µs versus 158.30 µs), and LuaJIT led cold histogram
-(72.46 µs versus 91.61 µs).
+The current runtime led the ten peers on all four cold medians, warm medians,
+and warm p95 figures. Its warm dispatch median was 0.7 ns slower than the
+previous Scheme runtime. The release benchmark executable grew from 2.10 MB
+to 2.41 MB with inlining and trace unrolling.
+
+The five-round published follow-up measured histogram at 31.48 µs versus
+34.12 µs for LuaJIT and 51.75 µs for Chez. LuaJIT was slightly faster in two
+individual rounds. The follow-up also repeated the dispatch, arithmetic,
+and host-call wins against the leading peers.
 
 **Portable Scheme variants.** Each adapter used the same Scheme source.
-The Rust rounds were rerun after the peer rounds with the final VM.
 
-| Workload | Current warm | Fastest peer warm |
-| --- | ---: | ---: |
-| dispatch | **65.1 ns** | 110.8 ns (Chez) |
-| arithmetic | 201.74 µs | 92.72 µs (Chez) |
-| histogram | 132.62 µs | 82.56 µs (Chez) |
-| host-calls | **34.74 µs** | 43.25 µs (Chez) |
+| Workload | Previous warm | Current warm | Fastest peer warm |
+| --- | ---: | ---: | ---: |
+| dispatch | 64.7 ns | **66.7 ns** | 110.2 ns (Chez) |
+| arithmetic | 186.68 µs | **67.83 µs** | 91.15 µs (Chez) |
+| histogram | 124.19 µs | **51.47 µs** | 56.26 µs (Chez) |
+| host-calls | 36.11 µs | **20.96 µs** | 29.70 µs (Chez) |
 
-The current runtime led all four cold medians among these Scheme adapters.
-[Raw runtime measurements](bench/results-2026-12-03-runtime.jsonl) include
-all samples, checksums, and per-round summaries.
+The current runtime led all three Scheme peers on the four cold medians, warm
+medians, and warm p95 figures. It also led Chez in each of the five head-to-head
+rounds for variant histogram and arithmetic.
+
+The raw reports include individual samples, checksums, and the head-to-head
+rounds. [Trace measurements](bench/results-2026-12-03-traces.jsonl) ·
+[Earlier runtime measurements](bench/results-2026-12-03-runtime.jsonl)
 
 ### Earlier prepared Rust comparison
 
@@ -197,6 +207,8 @@ flonum fallback and that overflow or an invalid vector index preserves effects
 already performed by typed bytecode. The benchmark
 grader passed all 27 held-back cases for the reference transfer ledger and all
 513 cases for 19 archived Scheme ledger submissions previously accepted by the
-existing Scheme adapters. Before timing, the prepared runner compared outputs
+existing Scheme adapters. The trace update passed the 27 reference cases and
+270 held-back cases from ten accepted archived submissions. Before timing,
+the prepared runner compared outputs
 and callback traces against the bytecode engine on 109 additional cases per
 suite. R7RS-small conformance requires a separate test suite.
