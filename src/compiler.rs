@@ -1,0 +1,942 @@
+use std::{collections::HashMap, sync::Arc};
+
+use crate::{
+    Error, Result,
+    macros::{Transformer, spelling},
+    primitives::Primitive,
+    reader::Datum,
+    specialize::{self, Kernel, Operand, Pattern},
+    vm::{Engine, Function, Index, Object, Op, Reg, Value},
+};
+
+pub(crate) fn compile(vm: &mut Engine, source: &[Datum]) -> Result<Index> {
+    let macros = vm.macros.clone();
+    let mut compiler = Compiler {
+        vm,
+        scopes: Vec::new(),
+        functions: Vec::new(),
+        current: 0,
+        macros,
+        expansion_depth: 0,
+    };
+    compiler.reserve_function();
+    compiler.globals(source)?;
+    let out = compiler.slots(1)?;
+    compiler.sequence(source, out, true, true)?;
+    compiler.emit(Op::Return(out));
+    let entry = compiler.vm.functions.len() as Index;
+    compiler.vm.functions.extend(compiler.functions);
+    compiler.vm.macros = compiler.macros;
+    Ok(entry)
+}
+
+struct Compiler<'a> {
+    vm: &'a mut Engine,
+    scopes: Vec<HashMap<String, (usize, Reg)>>,
+    functions: Vec<Function>,
+    current: usize,
+    macros: HashMap<String, Arc<Transformer>>,
+    expansion_depth: usize,
+}
+
+fn syntax(message: &str) -> Error {
+    Error::new(message)
+}
+
+fn identifier(datum: &Datum) -> Result<&str> {
+    datum.name().ok_or_else(|| syntax("expected an identifier"))
+}
+
+fn definition(form: &[Datum]) -> Result<(&str, &[Datum], Option<Datum>)> {
+    match form {
+        [name @ Datum::Name(_), value] => {
+            Ok((identifier(name)?, std::slice::from_ref(value), None))
+        }
+        [Datum::List(header, tail), body @ ..] if !header.is_empty() && !body.is_empty() => Ok((
+            identifier(&header[0])?,
+            body,
+            Some(Datum::List(header[1..].to_vec(), tail.clone())),
+        )),
+        _ => Err(syntax("malformed definition")),
+    }
+}
+
+fn formals(datum: &Datum) -> Result<(&[Datum], Option<&Datum>)> {
+    match datum {
+        Datum::List(names, rest) => Ok((names, rest.as_deref())),
+        Datum::Name(_) => Ok((&[], Some(datum))),
+        _ => Err(syntax("invalid formals")),
+    }
+}
+
+impl Compiler<'_> {
+    fn reserve_function(&mut self) -> usize {
+        let id = self.functions.len();
+        self.functions.push(Function {
+            code: Vec::new(),
+            slots: 0,
+            arity: 0,
+            rest: false,
+            captures: Vec::new(),
+            kernels: Vec::new(),
+            locals: Vec::new(),
+        });
+        id
+    }
+
+    fn code(&mut self) -> &mut Vec<Op> {
+        &mut self.functions[self.current].code
+    }
+
+    fn emit(&mut self, op: Op) -> usize {
+        let code = self.code();
+        let ip = code.len();
+        code.push(op);
+        ip
+    }
+
+    fn patch(&mut self, ip: usize) {
+        let code = self.code();
+        let target = code.len();
+        match &mut code[ip] {
+            Op::Jump(to) | Op::JumpTrue(_, to) | Op::JumpFalse(_, to) | Op::Kernel(_, _, to) => {
+                *to = target
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn slots(&mut self, count: usize) -> Result<Reg> {
+        let function = &mut self.functions[self.current];
+        let start = function.slots;
+        let count = Reg::try_from(count).map_err(|_| syntax("too many arguments or bindings"))?;
+        function.slots = start
+            .checked_add(count)
+            .ok_or_else(|| syntax("procedure has too many registers"))?;
+        Ok(start)
+    }
+
+    fn set_constant(&mut self, out: Reg, value: Value) {
+        self.emit(Op::Constant(out, value));
+    }
+
+    fn globals(&mut self, forms: &[Datum]) -> Result<()> {
+        for datum in forms {
+            let Ok(form) = datum.list() else { continue };
+            match form
+                .split_first()
+                .and_then(|(head, rest)| head.name().map(|name| (name, rest)))
+            {
+                Some(("define", rest)) => {
+                    self.vm.global_slot(definition(rest)?.0);
+                }
+                Some(("define-values", [names, _])) => {
+                    let (names, rest) = formals(names)?;
+                    for name in names.iter().chain(rest) {
+                        self.vm.global_slot(identifier(name)?);
+                    }
+                }
+                Some(("begin", rest)) => self.globals(rest)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn binding(&self, name: &str) -> Option<(usize, Reg)> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    fn local(&mut self, name: &str) -> Result<Option<Reg>> {
+        let Some((owner, slot)) = self.binding(name) else {
+            return Ok(None);
+        };
+        if owner == self.current {
+            return Ok(Some(slot));
+        }
+        // Scopes for intermediate procedures carry the parent function ID.
+        // Propagate the capture from the binding's owner to the innermost frame.
+        let mut source = slot;
+        let active = self
+            .scopes
+            .iter()
+            .filter_map(|scope| scope.get("\0").map(|entry| entry.0))
+            .collect::<Vec<_>>();
+        for function in active.into_iter().skip_while(|&function| function <= owner) {
+            let definition = &mut self.functions[function];
+            source = if let Some(&(local, _)) = definition
+                .captures
+                .iter()
+                .find(|&&(_, parent)| parent == source)
+            {
+                local
+            } else {
+                let local = definition.slots;
+                definition.slots = local
+                    .checked_add(1)
+                    .ok_or_else(|| syntax("too many captures"))?;
+                definition.captures.push((local, source));
+                local
+            };
+        }
+        Ok(Some(source))
+    }
+
+    fn bind(&mut self, name: &str, slot: Reg) -> Result<()> {
+        let scope = self.scopes.last_mut().unwrap();
+        if scope
+            .insert(name.to_owned(), (self.current, slot))
+            .is_some()
+        {
+            return Err(syntax("duplicate binding"));
+        }
+        self.functions[self.current].locals.push(slot);
+        Ok(())
+    }
+
+    fn sequence(&mut self, forms: &[Datum], out: Reg, tail: bool, global: bool) -> Result<()> {
+        if let Some((last, prefix)) = forms.split_last() {
+            for form in prefix {
+                self.expr(form, out, false, global)?;
+            }
+            self.expr(last, out, tail, global)
+        } else {
+            self.set_constant(out, Value::Unspecified);
+            Ok(())
+        }
+    }
+
+    fn body(&mut self, forms: &[Datum], out: Reg, tail: bool) -> Result<()> {
+        if forms.is_empty() {
+            return Err(syntax("missing procedure or binding body"));
+        }
+        self.scopes.push(HashMap::new());
+        for form in forms {
+            let Ok([head, rest @ ..]) = form.list() else {
+                break;
+            };
+            match head.name() {
+                Some("define") => {
+                    let slot = self.slots(1)?;
+                    self.bind(definition(rest)?.0, slot)?;
+                }
+                Some("define-values") => {
+                    let [names, _] = rest else {
+                        return Err(syntax("define-values needs formals and initializer"));
+                    };
+                    let (names, rest) = formals(names)?;
+                    for name in names.iter().chain(rest) {
+                        let slot = self.slots(1)?;
+                        self.bind(identifier(name)?, slot)?;
+                    }
+                }
+                _ => break,
+            }
+        }
+        self.sequence(forms, out, tail, false)?;
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn literal(&mut self, datum: &Datum) -> Value {
+        match datum {
+            Datum::Int(n) => Value::Integer(*n),
+            Datum::Float(n) => Value::Float(*n),
+            Datum::Bool(b) => Value::Boolean(*b),
+            Datum::Char(c) => Value::Character(*c),
+            Datum::Text(s) => self.vm.allocate(Object::Text(s.clone())),
+            Datum::Name(name) => self.vm.symbol(spelling(name)),
+            Datum::List(values, tail) => {
+                let mut result = tail.as_ref().map_or(Value::Nil, |tail| self.literal(tail));
+                for value in values.iter().rev() {
+                    let value = self.literal(value);
+                    result = self.vm.allocate(Object::Pair(value, result, false));
+                }
+                result
+            }
+            Datum::Vector(values) => {
+                let values = values.iter().map(|value| self.literal(value)).collect();
+                self.vm.allocate(Object::Vector(values, false))
+            }
+        }
+    }
+
+    fn variable(&mut self, name: &str, out: Reg) -> Result<()> {
+        if let Some(slot) = self.local(name)? {
+            self.emit(Op::Copy(out, slot));
+        } else if let Some(p) = self.primitive(name) {
+            self.set_constant(out, Value::Primitive(p));
+        } else {
+            let slot = match self.vm.globals.get(name) {
+                Some(&slot) => slot,
+                None => self.vm.global_slot(spelling(name)),
+            };
+            self.emit(Op::Global(out, slot));
+        }
+        Ok(())
+    }
+
+    fn primitive(&self, name: &str) -> Option<Primitive> {
+        if let Some(name) = self.keyword(name)
+            && !self.macros.contains_key(name)
+        {
+            Primitive::find(name)
+        } else {
+            None
+        }
+    }
+
+    fn keyword<'a>(&self, name: &'a str) -> Option<&'a str> {
+        let source = spelling(name);
+        (self.binding(name).is_none()
+            && !self.vm.globals.contains_key(name)
+            && !self.vm.globals.contains_key(source))
+        .then_some(source)
+    }
+
+    fn lambda(&mut self, params: &Datum, body: &[Datum], out: Reg) -> Result<()> {
+        let parent = self.current;
+        let function = self.reserve_function();
+        self.current = function;
+        self.scopes
+            .push(HashMap::from([("\0".into(), (function, 0))]));
+        let (params, rest) = formals(params)?;
+        for param in params.iter().chain(rest) {
+            let slot = self.slots(1)?;
+            self.bind(identifier(param)?, slot)?;
+        }
+        self.functions[function].arity = params.len() as Reg;
+        self.functions[function].rest = rest.is_some();
+        let result = self.slots(1)?;
+        self.body(body, result, true)?;
+        self.emit(Op::Return(result));
+        self.scopes.pop();
+        self.current = parent;
+        self.emit(Op::Closure(
+            out,
+            (self.vm.functions.len() + function) as Index,
+        ));
+        Ok(())
+    }
+
+    fn expr(&mut self, datum: &Datum, out: Reg, tail: bool, global: bool) -> Result<()> {
+        let form = match datum {
+            Datum::List(forms, None) if !forms.is_empty() => forms,
+            Datum::List(..) => return Err(syntax("expected a nonempty proper expression")),
+            Datum::Name(name) => return self.variable(name, out),
+            datum => {
+                let value = self.literal(datum);
+                self.set_constant(out, value);
+                return Ok(());
+            }
+        };
+        let operator = &form[0];
+        let args = &form[1..];
+        let keyword = operator.name().and_then(|name| self.keyword(name));
+        if let Some(transformer) = keyword.and_then(|name| self.macros.get(name)).cloned() {
+            if self.expansion_depth >= 96 {
+                return Err(syntax("recursive macro expansion limit exceeded"));
+            }
+            self.vm.syntax_mark += 1;
+            let expansion = transformer.expand(args, self.vm.syntax_mark, |name| {
+                self.binding(name).is_some()
+            })?;
+            self.expansion_depth += 1;
+            let result = self.expr(&expansion, out, tail, global);
+            self.expansion_depth -= 1;
+            return result;
+        }
+        match keyword {
+            Some("quote") => {
+                let [value] = args else {
+                    return Err(syntax("quote expects one datum"));
+                };
+                let value = self.literal(value);
+                self.set_constant(out, value);
+            }
+            Some("quasiquote") => {
+                let [value] = args else {
+                    return Err(syntax("quasiquote expects one datum"));
+                };
+                self.quasiquote(value, out, 1)?;
+            }
+            Some("unquote" | "unquote-splicing") => {
+                return Err(syntax("unquote outside quasiquote"));
+            }
+            Some("if") => {
+                let [test, yes, rest @ ..] = args else {
+                    return Err(syntax("if expects a test and consequent"));
+                };
+                if rest.len() > 1 {
+                    return Err(syntax("if accepts at most one alternate"));
+                }
+                self.expr(test, out, false, false)?;
+                let no = self.emit(Op::JumpFalse(out, 0));
+                self.expr(yes, out, tail, false)?;
+                let end = self.emit(Op::Jump(0));
+                self.patch(no);
+                self.sequence(rest, out, tail, false)?;
+                self.patch(end);
+            }
+            Some("begin") => self.sequence(args, out, tail, global)?,
+            Some("lambda") => {
+                let [params, body @ ..] = args else {
+                    return Err(syntax("missing lambda formals"));
+                };
+                self.lambda(params, body, out)?;
+            }
+            Some("let" | "let*" | "letrec" | "letrec*") => {
+                self.let_form(keyword.unwrap(), args, out, tail)?;
+            }
+            Some("let-values" | "let*-values") => {
+                self.let_values(args, out, tail, keyword == Some("let*-values"))?;
+            }
+            Some("and" | "or") => {
+                let mut exits = Vec::new();
+                if let Some((last, prefix)) = args.split_last() {
+                    for operand in prefix {
+                        self.expr(operand, out, false, false)?;
+                        exits.push(self.emit(if keyword == Some("and") {
+                            Op::JumpFalse(out, 0)
+                        } else {
+                            Op::JumpTrue(out, 0)
+                        }));
+                    }
+                    self.expr(last, out, tail, false)?;
+                } else {
+                    self.set_constant(out, Value::Boolean(keyword == Some("and")));
+                }
+                for exit in exits {
+                    self.patch(exit);
+                }
+            }
+            Some("when" | "unless") => {
+                let [test, body @ ..] = args else {
+                    return Err(syntax("missing conditional test"));
+                };
+                self.expr(test, out, false, false)?;
+                let skip = self.emit(if keyword == Some("when") {
+                    Op::JumpFalse(out, 0)
+                } else {
+                    Op::JumpTrue(out, 0)
+                });
+                self.sequence(body, out, tail, false)?;
+                self.patch(skip);
+                self.set_constant(out, Value::Unspecified);
+            }
+            Some("cond") => self.conditional(args, out, tail)?,
+            Some("case") => self.case(args, out, tail)?,
+            Some("define-syntax") if global => {
+                let [name, transformer] = args else {
+                    return Err(syntax("define-syntax needs an identifier and transformer"));
+                };
+                self.macros.insert(
+                    identifier(name)?.into(),
+                    Arc::new(Transformer::parse(transformer)?),
+                );
+                self.set_constant(out, Value::Unspecified);
+            }
+            Some("define-values") => {
+                let [params, initializer] = args else {
+                    return Err(syntax("define-values needs formals and initializer"));
+                };
+                let (names, rest) = formals(params)?;
+                let slots = self.slots(names.len() + usize::from(rest.is_some()))?;
+                self.expr(initializer, out, false, false)?;
+                self.emit(Op::Unpack(out, slots, names.len() as Reg, rest.is_some()));
+                for (i, name) in names.iter().chain(rest).enumerate() {
+                    let name = identifier(name)?;
+                    let input = slots + i as Reg;
+                    if global {
+                        let global = self.vm.global_slot(name);
+                        self.emit(Op::SetGlobal(global, input));
+                    } else {
+                        let slot = self.local(name)?.ok_or_else(|| {
+                            syntax("define-values must be at the start of the body")
+                        })?;
+                        self.emit(Op::Assign(slot, input));
+                    }
+                }
+                self.set_constant(out, Value::Unspecified);
+            }
+            Some("define") => {
+                let (name, body, params) = definition(args)?;
+                let binding = if global { None } else { self.local(name)? };
+                if !global && binding.is_none() {
+                    return Err(syntax("definitions must occur at the start of the body"));
+                }
+                if let Some(params) = params {
+                    self.lambda(&params, body, out)?;
+                } else {
+                    self.expr(&body[0], out, false, false)?;
+                }
+                if let Some(slot) = binding {
+                    self.emit(Op::Assign(slot, out));
+                } else {
+                    let slot = self.vm.global_slot(name);
+                    self.emit(Op::SetGlobal(slot, out));
+                }
+                self.set_constant(out, Value::Unspecified);
+            }
+            Some("set!") => {
+                let [name, value] = args else {
+                    return Err(syntax("set! expects an identifier and value"));
+                };
+                let name = identifier(name)?;
+                self.expr(value, out, false, false)?;
+                if let Some(slot) = self.local(name)? {
+                    self.emit(Op::Assign(slot, out));
+                } else {
+                    let slot = *self
+                        .vm
+                        .globals
+                        .get(name)
+                        .or_else(|| self.vm.globals.get(spelling(name)))
+                        .ok_or_else(|| syntax("assignment to unbound or imported variable"))?;
+                    self.emit(Op::SetGlobal(slot, out));
+                }
+                self.set_constant(out, Value::Unspecified);
+            }
+            Some("import") if global => {
+                for spec in args {
+                    let [scheme, base] = spec.list()? else {
+                        return Err(syntax("unsupported import set"));
+                    };
+                    if scheme.name() != Some("scheme") || base.name() != Some("base") {
+                        return Err(syntax("unsupported Scheme library"));
+                    }
+                }
+                self.set_constant(out, Value::Unspecified);
+            }
+            _ => self.application(operator, args, out, tail)?,
+        }
+        Ok(())
+    }
+
+    fn let_values(&mut self, args: &[Datum], out: Reg, tail: bool, sequential: bool) -> Result<()> {
+        let [bindings, body @ ..] = args else {
+            return Err(syntax("missing let-values bindings"));
+        };
+        let depth = self.scopes.len();
+        self.scopes.push(HashMap::new());
+        let mut parallel = Vec::new();
+        for binding in bindings.list()? {
+            let [params, initializer] = binding.list()? else {
+                return Err(syntax("malformed let-values binding"));
+            };
+            let (names, rest) = formals(params)?;
+            let slots = self.slots(names.len() + usize::from(rest.is_some()))?;
+            self.expr(initializer, out, false, false)?;
+            self.emit(Op::Unpack(out, slots, names.len() as Reg, rest.is_some()));
+            if sequential {
+                self.scopes.push(HashMap::new());
+            }
+            for (i, name) in names.iter().chain(rest).enumerate() {
+                let name = identifier(name)?;
+                let slot = slots + i as Reg;
+                if sequential {
+                    self.bind(name, slot)?;
+                } else {
+                    parallel.push((name, slot));
+                }
+            }
+        }
+        for (name, slot) in parallel {
+            self.bind(name, slot)?;
+        }
+        self.body(body, out, tail)?;
+        self.scopes.truncate(depth);
+        Ok(())
+    }
+
+    fn quasiquote(&mut self, datum: &Datum, out: Reg, depth: usize) -> Result<()> {
+        match datum {
+            Datum::List(items, tail) => {
+                let nesting = match items.as_slice() {
+                    [name, inner] if tail.is_none() => match (name.name().map(spelling), depth) {
+                        (Some("unquote"), 1) => return self.expr(inner, out, false, false),
+                        (Some("unquote-splicing"), 1) => {
+                            return Err(syntax(
+                                "unquote-splicing requires a list or vector element",
+                            ));
+                        }
+                        (Some("quasiquote"), _) => 1,
+                        (Some("unquote" | "unquote-splicing"), _) => -1,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                let depth = depth.checked_add_signed(nesting).unwrap();
+                self.quasiquote_list(items, tail.as_deref(), out, depth)?;
+            }
+            Datum::Vector(items) => {
+                self.quasiquote_list(items, None, out, depth)?;
+                self.emit(Op::Unary(out, Primitive::ListToVector, out));
+            }
+            datum => {
+                let value = self.literal(datum);
+                self.set_constant(out, value);
+            }
+        }
+        Ok(())
+    }
+
+    fn quasiquote_list(
+        &mut self,
+        items: &[Datum],
+        tail: Option<&Datum>,
+        out: Reg,
+        depth: usize,
+    ) -> Result<()> {
+        let mut elements = Vec::with_capacity(items.len());
+        for item in items {
+            let slot = self.slots(1)?;
+            let splice = if depth == 1
+                && let Ok([name, value]) = item.list()
+                && name.name().map(spelling) == Some("unquote-splicing")
+            {
+                self.expr(value, slot, false, false)?;
+                true
+            } else {
+                self.quasiquote(item, slot, depth)?;
+                false
+            };
+            elements.push((slot, splice));
+        }
+        if let Some(tail) = tail {
+            self.quasiquote(tail, out, depth)?;
+        } else {
+            self.set_constant(out, Value::Nil);
+        }
+        for (slot, splice) in elements.into_iter().rev() {
+            let op = if splice {
+                Primitive::Append
+            } else {
+                Primitive::Cons
+            };
+            self.emit(Op::Binary(out, op, slot, out));
+        }
+        Ok(())
+    }
+
+    fn case(&mut self, forms: &[Datum], out: Reg, tail: bool) -> Result<()> {
+        let [key, clauses @ ..] = forms else {
+            return Err(syntax("case expects a key"));
+        };
+        let key_slot = self.slots(1)?;
+        self.expr(key, key_slot, false, false)?;
+        let mut exits = Vec::new();
+        let mut otherwise = false;
+        for (i, clause) in clauses.iter().enumerate() {
+            let [choices, body @ ..] = clause.list()? else {
+                return Err(syntax("empty case clause"));
+            };
+            if body.is_empty() {
+                return Err(syntax("case clause needs a body"));
+            }
+            let next = if choices.name().and_then(|name| self.keyword(name)) == Some("else") {
+                if i + 1 != clauses.len() {
+                    return Err(syntax("case else clause must come last"));
+                }
+                otherwise = true;
+                None
+            } else {
+                let mut matches = Vec::new();
+                for datum in choices.list()? {
+                    let value = self.literal(datum);
+                    self.set_constant(out, value);
+                    self.emit(Op::Binary(out, Primitive::Eqv, key_slot, out));
+                    matches.push(self.emit(Op::JumpTrue(out, 0)));
+                }
+                let next = self.emit(Op::Jump(0));
+                for branch in matches {
+                    self.patch(branch);
+                }
+                Some(next)
+            };
+            if let [arrow, receiver] = body
+                && arrow.name().and_then(|name| self.keyword(name)) == Some("=>")
+            {
+                let procedure = self.slots(1)?;
+                self.expr(receiver, procedure, false, false)?;
+                self.emit(if tail {
+                    Op::Tail(procedure, key_slot, 1)
+                } else {
+                    Op::Call(out, procedure, key_slot, 1)
+                });
+            } else {
+                self.sequence(body, out, tail, false)?;
+            }
+            exits.push(self.emit(Op::Jump(0)));
+            if let Some(next) = next {
+                self.patch(next);
+            }
+        }
+        if !otherwise {
+            self.set_constant(out, Value::Unspecified);
+        }
+        for exit in exits {
+            self.patch(exit);
+        }
+        Ok(())
+    }
+
+    fn conditional(&mut self, clauses: &[Datum], out: Reg, tail: bool) -> Result<()> {
+        let mut exits = Vec::new();
+        let mut otherwise = false;
+        for (i, clause) in clauses.iter().enumerate() {
+            let [test, body @ ..] = clause.list()? else {
+                return Err(syntax("empty cond clause"));
+            };
+            if test.name().and_then(|name| self.keyword(name)) == Some("else") {
+                if i + 1 != clauses.len() || body.is_empty() {
+                    return Err(syntax("cond else clause must have a body and come last"));
+                }
+                self.sequence(body, out, tail, false)?;
+                otherwise = true;
+                break;
+            }
+            self.expr(test, out, false, false)?;
+            let next = self.emit(Op::JumpFalse(out, 0));
+            if let [arrow, receiver] = body
+                && arrow.name().and_then(|name| self.keyword(name)) == Some("=>")
+            {
+                let function = self.slots(1)?;
+                self.expr(receiver, function, false, false)?;
+                self.emit(if tail {
+                    Op::Tail(function, out, 1)
+                } else {
+                    Op::Call(out, function, out, 1)
+                });
+            } else if !body.is_empty() {
+                self.sequence(body, out, tail, false)?;
+            }
+            exits.push(self.emit(Op::Jump(0)));
+            self.patch(next);
+        }
+        if !otherwise {
+            self.set_constant(out, Value::Unspecified);
+        }
+        for exit in exits {
+            self.patch(exit);
+        }
+        Ok(())
+    }
+
+    fn let_form(&mut self, kind: &str, args: &[Datum], out: Reg, tail: bool) -> Result<()> {
+        let (name, bindings, body) = match args {
+            [Datum::Name(name), bindings, body @ ..] if kind == "let" => {
+                (Some(name.as_str()), bindings, body)
+            }
+            [bindings, body @ ..] => (None, bindings, body),
+            _ => return Err(syntax("missing binding list")),
+        };
+        let bindings = bindings.list()?;
+        if let Some(name) = name {
+            let mut params = Vec::new();
+            let inputs = self.slots(bindings.len())?;
+            for (i, binding) in bindings.iter().enumerate() {
+                let [param, initializer] = binding.list()? else {
+                    return Err(syntax("malformed binding"));
+                };
+                params.push(param.clone());
+                self.expr(initializer, inputs + i as Reg, false, false)?;
+            }
+            let fast = self.loop_kernel(name, &params, body, inputs, out)?;
+            self.scopes.push(HashMap::new());
+            let loop_slot = self.slots(1)?;
+            self.bind(name, loop_slot)?;
+            let lambda = self.slots(1)?;
+            self.lambda(&Datum::List(params, None), body, lambda)?;
+            self.emit(Op::Assign(loop_slot, lambda));
+            self.emit(if tail {
+                Op::Tail(lambda, inputs, bindings.len() as Reg)
+            } else {
+                Op::Call(out, lambda, inputs, bindings.len() as Reg)
+            });
+            self.scopes.pop();
+            if let Some(fast) = fast {
+                self.patch(fast);
+            }
+            return Ok(());
+        }
+        let scope_count = self.scopes.len();
+        self.scopes.push(HashMap::new());
+        let recursive = matches!(kind, "letrec" | "letrec*");
+        let mut definitions = Vec::new();
+        for binding in bindings {
+            let [name, initializer] = binding.list()? else {
+                return Err(syntax("malformed binding"));
+            };
+            let slot = self.slots(1)?;
+            definitions.push((identifier(name)?, initializer, slot));
+            if recursive {
+                self.bind(identifier(name)?, slot)?;
+            }
+        }
+        for &(name, initializer, slot) in &definitions {
+            if recursive {
+                let temp = self.slots(1)?;
+                self.expr(initializer, temp, false, false)?;
+                self.emit(Op::Assign(slot, temp));
+            } else {
+                self.expr(initializer, slot, false, false)?;
+            }
+            if kind == "let*" {
+                self.scopes.push(HashMap::new());
+                self.bind(name, slot)?;
+            }
+        }
+        if kind == "let" {
+            for &(name, _, slot) in &definitions {
+                self.bind(name, slot)?;
+            }
+        }
+        self.body(body, out, tail)?;
+        self.scopes.truncate(scope_count);
+        Ok(())
+    }
+
+    fn loop_kernel(
+        &mut self,
+        name: &str,
+        params: &[Datum],
+        body: &[Datum],
+        inputs: Reg,
+        out: Reg,
+    ) -> Result<Option<usize>> {
+        let visible = |op: &str| name != op && params.iter().all(|param| param.name() != Some(op));
+        let primitive = |op: &str| visible(op).then(|| self.primitive(op)).flatten();
+        let keyword = |op: &str| {
+            visible(op)
+                && self.binding(op).is_none()
+                && !self.vm.globals.contains_key(op)
+                && !self.macros.contains_key(op)
+        };
+        let pattern = match params {
+            [i, a] => specialize::counted(
+                name,
+                identifier(i)?,
+                identifier(a)?,
+                body,
+                primitive,
+                keyword,
+            ),
+            [list] => specialize::vector_update(name, identifier(list)?, body, primitive, keyword),
+            _ => None,
+        };
+        let mut operand = |datum: &Datum| -> Result<Option<Operand>> {
+            Ok(match datum {
+                Datum::Int(n) => Some(Operand::Constant(*n)),
+                Datum::Name(name) => self.local(name)?.map(Operand::Slot),
+                _ => None,
+            })
+        };
+        let kernel = match pattern {
+            Some(Pattern::ModularFold {
+                limit,
+                multiplier,
+                divisor,
+            }) => {
+                let Some(limit) = operand(limit)? else {
+                    return Ok(None);
+                };
+                Kernel::ModularFold {
+                    counter: inputs,
+                    accumulator: inputs + 1,
+                    limit,
+                    multiplier,
+                    divisor,
+                }
+            }
+            Some(Pattern::HostFold {
+                limit,
+                callback,
+                args,
+            }) => {
+                let Some(limit) = operand(limit)? else {
+                    return Ok(None);
+                };
+                if self.binding(callback).is_some() {
+                    return Ok(None);
+                }
+                let Some(&callback) = self.vm.globals.get(callback) else {
+                    return Ok(None);
+                };
+                Kernel::HostFold {
+                    counter: inputs,
+                    accumulator: inputs + 1,
+                    limit,
+                    callback,
+                    args,
+                }
+            }
+            Some(Pattern::VectorUpdate {
+                vector,
+                divisor,
+                increment,
+            }) => {
+                let (Some(vector), Some(divisor), Some(increment)) =
+                    (operand(vector)?, operand(divisor)?, operand(increment)?)
+                else {
+                    return Ok(None);
+                };
+                Kernel::VectorUpdate {
+                    list: inputs,
+                    vector,
+                    divisor,
+                    increment,
+                }
+            }
+            None => return Ok(None),
+        };
+        let kernels = &mut self.functions[self.current].kernels;
+        let index = kernels.len() as Index;
+        kernels.push(kernel);
+        Ok(Some(self.emit(Op::Kernel(out, index, 0))))
+    }
+
+    fn application(
+        &mut self,
+        operator: &Datum,
+        args: &[Datum],
+        out: Reg,
+        tail: bool,
+    ) -> Result<()> {
+        let primitive = operator
+            .name()
+            .and_then(|name| self.primitive(name))
+            .filter(|p| {
+                !matches!(
+                    p,
+                    Primitive::Apply
+                        | Primitive::CallCc
+                        | Primitive::CallWithValues
+                        | Primitive::Values
+                )
+            });
+        let function = if primitive.is_none() {
+            let slot = self.slots(1)?;
+            self.expr(operator, slot, false, false)?;
+            slot
+        } else {
+            0
+        };
+        let inputs = self.slots(args.len())?;
+        for (i, arg) in args.iter().enumerate() {
+            self.expr(arg, inputs + i as Reg, false, false)?;
+        }
+        let op = match (primitive, args.len() as Reg) {
+            (Some(p), 1) => Op::Unary(out, p, inputs),
+            (Some(p), 2) => Op::Binary(out, p, inputs, inputs + 1),
+            (Some(p), count) => Op::Prim(out, p, inputs, count),
+            (None, count) if tail => Op::Tail(function, inputs, count),
+            (None, count) => Op::Call(out, function, inputs, count),
+        };
+        self.emit(op);
+        Ok(())
+    }
+}

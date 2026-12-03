@@ -1,0 +1,7 @@
+[package]
+name = "scheme"
+version = "0.1.0"
+edition = "2024"
+description = "An embeddable Scheme bytecode runtime in safe Rust"
+
+[dependencies]

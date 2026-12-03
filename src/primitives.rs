@@ -1,0 +1,425 @@
+use crate::{
+    Error, Result,
+    vm::{Engine, Object, Value},
+};
+
+macro_rules! primitives {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Primitive { $($variant),+ }
+
+        impl Primitive {
+            pub(crate) fn find(name: &str) -> Option<Self> {
+                match name {
+                    "call/cc" => Some(Self::CallCc),
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+primitives! {
+    Add => "+", Sub => "-", Mul => "*", Div => "/",
+    NumEq => "=", Lt => "<", Le => "<=", Gt => ">", Ge => ">=",
+    Mod => "modulo", FloorRem => "floor-remainder", Quot => "quotient",
+    Rem => "remainder", FloorQuot => "floor-quotient",
+    TruncQuot => "truncate-quotient", TruncRem => "truncate-remainder",
+    Zero => "zero?", Positive => "positive?", Negative => "negative?",
+    Even => "even?", Odd => "odd?", Abs => "abs", Min => "min", Max => "max",
+    Integer => "integer?", Number => "number?", Exact => "exact?", Inexact => "inexact?",
+    Boolean => "boolean?", Character => "char?", Symbol => "symbol?", Text => "string?",
+    CharToInteger => "char->integer", IntegerToChar => "integer->char",
+    Not => "not", Null => "null?", Pair => "pair?", IsList => "list?",
+    Cons => "cons", Car => "car", Cdr => "cdr", Caar => "caar", Cadr => "cadr",
+    Cdar => "cdar", Cddr => "cddr", Caddr => "caddr", Cadddr => "cadddr",
+    SetCar => "set-car!", SetCdr => "set-cdr!", List => "list", Length => "length",
+    Reverse => "reverse", Append => "append", ListRef => "list-ref", ListTail => "list-tail",
+    Vector => "vector", IsVector => "vector?", MakeVector => "make-vector",
+    VectorRef => "vector-ref", VectorSet => "vector-set!", VectorLength => "vector-length",
+    VectorToList => "vector->list", ListToVector => "list->vector",
+    Eq => "eq?", Eqv => "eqv?", Equal => "equal?", Procedure => "procedure?", Apply => "apply",
+    CallCc => "call-with-current-continuation",
+    Values => "values", CallWithValues => "call-with-values",
+    StringLength => "string-length", StringRef => "string-ref", StringAppend => "string-append",
+    StringToSymbol => "string->symbol", SymbolToString => "symbol->string",
+    RaiseError => "error",
+}
+
+fn arity() -> Error {
+    Error::new("wrong number of arguments")
+}
+
+fn numeric() -> Error {
+    Error::new("expected a number")
+}
+
+fn overflow() -> Error {
+    Error::new("integer overflow or division by zero")
+}
+
+fn number(value: Value) -> Result<f64> {
+    match value {
+        Value::Integer(n) => Ok(n as f64),
+        Value::Float(n) => Ok(n),
+        _ => Err(numeric()),
+    }
+}
+
+fn index(value: Value) -> Result<usize> {
+    usize::try_from(value.as_integer()?).map_err(|_| Error::new("expected a nonnegative index"))
+}
+
+#[inline]
+pub(crate) fn arithmetic(p: Primitive, a: Value, b: Value) -> Result<Value> {
+    use Primitive::*;
+    if let (Value::Integer(a), Value::Integer(b)) = (a, b) {
+        let value = match p {
+            Add => a.checked_add(b),
+            Sub => a.checked_sub(b),
+            Mul => a.checked_mul(b),
+            Div => {
+                if trunc_rem(a, b)? != 0 {
+                    return Err(Error::new("non-integer exact rationals are unsupported"));
+                }
+                a.checked_div(b)
+            }
+            Mod | FloorRem => return Ok(Value::Integer(floor_rem(a, b)?)),
+            FloorQuot => {
+                return a
+                    .checked_div(b)
+                    .and_then(|q| {
+                        let r = a % b;
+                        if r != 0 && (r < 0) != (b < 0) {
+                            q.checked_sub(1)
+                        } else {
+                            Some(q)
+                        }
+                    })
+                    .map(Value::Integer)
+                    .ok_or_else(overflow);
+            }
+            Rem | TruncRem => return Ok(Value::Integer(trunc_rem(a, b)?)),
+            Quot | TruncQuot => a.checked_div(b),
+            NumEq => return Ok(Value::Boolean(a == b)),
+            Lt => return Ok(Value::Boolean(a < b)),
+            Le => return Ok(Value::Boolean(a <= b)),
+            Gt => return Ok(Value::Boolean(a > b)),
+            Ge => return Ok(Value::Boolean(a >= b)),
+            Min => Some(a.min(b)),
+            Max => Some(a.max(b)),
+            _ => return Err(numeric()),
+        };
+        return value.map(Value::Integer).ok_or_else(overflow);
+    }
+    let (a, b) = (number(a)?, number(b)?);
+    Ok(match p {
+        Add => Value::Float(a + b),
+        Sub => Value::Float(a - b),
+        Mul => Value::Float(a * b),
+        Div => Value::Float(a / b),
+        NumEq => Value::Boolean(a == b),
+        Lt => Value::Boolean(a < b),
+        Le => Value::Boolean(a <= b),
+        Gt => Value::Boolean(a > b),
+        Ge => Value::Boolean(a >= b),
+        Min => Value::Float(a.min(b)),
+        Max => Value::Float(a.max(b)),
+        _ => return Err(Error::new("expected exact integer operands")),
+    })
+}
+
+pub(crate) fn trunc_rem(a: i64, b: i64) -> Result<i64> {
+    if b == -1 {
+        Ok(0)
+    } else {
+        a.checked_rem(b).ok_or_else(overflow)
+    }
+}
+
+#[inline]
+pub(crate) fn floor_rem(a: i64, b: i64) -> Result<i64> {
+    let r = trunc_rem(a, b)?;
+    Ok(if r != 0 && (r < 0) != (b < 0) {
+        r + b
+    } else {
+        r
+    })
+}
+
+#[inline]
+pub(crate) fn pair(vm: &Engine, value: Value) -> Result<(Value, Value)> {
+    vm.pair(value)
+}
+
+fn vector(vm: &Engine, value: Value) -> Result<&[Value]> {
+    match vm.object(value)? {
+        Object::Vector(values, _) => Ok(values),
+        _ => Err(Error::new("expected a vector")),
+    }
+}
+
+fn text(vm: &Engine, value: Value) -> Result<&str> {
+    match vm.object(value)? {
+        Object::Text(text) => Ok(text),
+        _ => Err(Error::new("expected a string")),
+    }
+}
+
+pub(crate) fn list_parts(vm: &Engine, mut value: Value) -> Result<Vec<Value>> {
+    let mut items = Vec::new();
+    let mut fast = value;
+    while value != Value::Nil {
+        let (head, tail) = pair(vm, value)?;
+        items.push(head);
+        value = tail;
+        fast = pair(vm, fast)
+            .and_then(|(_, tail)| pair(vm, tail))
+            .map_or(Value::Nil, |(_, tail)| tail);
+        if value != Value::Nil && fast == value {
+            return Err(Error::new("expected an acyclic list"));
+        }
+    }
+    Ok(items)
+}
+
+fn equal(vm: &Engine, a: Value, b: Value) -> Result<Value> {
+    let mut pending = vec![(a, b)];
+    let mut seen = std::collections::HashSet::new();
+    while let Some((a, b)) = pending.pop() {
+        if a == b {
+            continue;
+        }
+        let (Value::Object(a_ref), Value::Object(b_ref)) = (a, b) else {
+            return Ok(Value::Boolean(false));
+        };
+        if !seen.insert((a_ref, b_ref)) {
+            continue;
+        }
+        if let (Ok((a, d)), Ok((b, e))) = (vm.pair(a), vm.pair(b)) {
+            pending.extend([(a, b), (d, e)]);
+            continue;
+        }
+        match (vm.object(a), vm.object(b)) {
+            (Ok(Object::Vector(a, _)), Ok(Object::Vector(b, _))) if a.len() == b.len() => {
+                pending.extend(a.iter().copied().zip(b.iter().copied()));
+            }
+            (Ok(Object::Text(a)), Ok(Object::Text(b))) if a == b => {}
+            _ => return Ok(Value::Boolean(false)),
+        }
+    }
+    Ok(Value::Boolean(true))
+}
+
+pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
+    use Primitive::*;
+    Ok(match p {
+        Values => a,
+        Add | Mul | Min | Max => {
+            number(a)?;
+            a
+        }
+        Sub => return arithmetic(Sub, Value::Integer(0), a),
+        Div => return arithmetic(Div, Value::Integer(1), a),
+        Zero => return arithmetic(NumEq, a, Value::Integer(0)),
+        Positive => return arithmetic(Gt, a, Value::Integer(0)),
+        Negative => return arithmetic(Lt, a, Value::Integer(0)),
+        Abs => match a {
+            Value::Integer(n) => Value::Integer(n.checked_abs().ok_or_else(overflow)?),
+            _ => Value::Float(number(a)?.abs()),
+        },
+        Even => Value::Boolean(a.as_integer()? % 2 == 0),
+        Odd => Value::Boolean(a.as_integer()? % 2 != 0),
+        Integer => Value::Boolean(
+            matches!(a, Value::Integer(_))
+                || matches!(a, Value::Float(n) if n.is_finite() && n.fract() == 0.0),
+        ),
+        Number => Value::Boolean(matches!(a, Value::Integer(_) | Value::Float(_))),
+        Exact => Value::Boolean(matches!(a, Value::Integer(_))),
+        Inexact => Value::Boolean(matches!(a, Value::Float(_))),
+        Boolean => Value::Boolean(matches!(a, Value::Boolean(_))),
+        Character => Value::Boolean(matches!(a, Value::Character(_))),
+        Symbol => Value::Boolean(matches!(vm.object(a), Ok(Object::Symbol(_)))),
+        Text => Value::Boolean(matches!(vm.object(a), Ok(Object::Text(_)))),
+        CharToInteger => match a {
+            Value::Character(c) => Value::Integer(i64::from(u32::from(c))),
+            _ => return Err(Error::new("expected a character")),
+        },
+        IntegerToChar => Value::Character(
+            u32::try_from(a.as_integer()?)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| Error::new("invalid Unicode scalar value"))?,
+        ),
+        Not => Value::Boolean(!a.truthy()),
+        Null => Value::Boolean(a == Value::Nil),
+        Pair => Value::Boolean(vm.pair(a).is_ok()),
+        IsList => Value::Boolean(list_parts(vm, a).is_ok()),
+        Car => pair(vm, a)?.0,
+        Cdr => pair(vm, a)?.1,
+        Caar => pair(vm, pair(vm, a)?.0)?.0,
+        Cadr => pair(vm, pair(vm, a)?.1)?.0,
+        Cdar => pair(vm, pair(vm, a)?.0)?.1,
+        Cddr => pair(vm, pair(vm, a)?.1)?.1,
+        Caddr => pair(vm, pair(vm, pair(vm, a)?.1)?.1)?.0,
+        Cadddr => pair(vm, pair(vm, pair(vm, pair(vm, a)?.1)?.1)?.1)?.0,
+        List => vm.cons(a, Value::Nil),
+        Length => Value::Integer(list_parts(vm, a)?.len() as i64),
+        Reverse => {
+            let values = list_parts(vm, a)?;
+            vm.list(values.into_iter().rev())
+        }
+        IsVector => Value::Boolean(matches!(vm.object(a), Ok(Object::Vector(..)))),
+        Vector => vm.allocate(Object::Vector(vec![a], true)),
+        MakeVector => return binary(vm, MakeVector, a, Value::Unspecified),
+        VectorLength => Value::Integer(vector(vm, a)?.len() as i64),
+        VectorToList => vm.list(vector(vm, a)?.to_vec().into_iter()),
+        ListToVector => vm.allocate(Object::Vector(list_parts(vm, a)?, true)),
+        Procedure => Value::Boolean(
+            matches!(a, Value::Primitive(_))
+                || matches!(
+                    vm.object(a),
+                    Ok(Object::Closure(..)
+                        | Object::Host(_)
+                        | Object::HostI32(_)
+                        | Object::Continuation(_))
+                ),
+        ),
+        StringLength => Value::Integer(text(vm, a)?.chars().count() as i64),
+        StringAppend => vm.allocate(Object::Text(text(vm, a)?.to_owned())),
+        StringToSymbol => {
+            let name = text(vm, a)?.to_owned();
+            vm.symbol(&name)
+        }
+        SymbolToString => match vm.object(a)? {
+            Object::Symbol(s) => vm.allocate(Object::Text(s.clone())),
+            _ => return Err(Error::new("expected a symbol")),
+        },
+        Append => a,
+        RaiseError => return Err(Error::new(vm.write(a)?)),
+        _ => return Err(arity()),
+    })
+}
+
+#[inline]
+pub(crate) fn binary(vm: &mut Engine, p: Primitive, a: Value, b: Value) -> Result<Value> {
+    use Primitive::*;
+    Ok(match p {
+        Add | Sub | Mul | Div | NumEq | Lt | Le | Gt | Ge | Mod | FloorRem | Quot | Rem
+        | FloorQuot | TruncQuot | TruncRem | Min | Max => return arithmetic(p, a, b),
+        Cons => vm.cons(a, b),
+        SetCar | SetCdr => return vm.set_pair(a, b, p == SetCar),
+        List => vm.list([a, b].into_iter()),
+        ListRef | ListTail => {
+            let mut value = a;
+            for _ in 0..index(b)? {
+                value = pair(vm, value)?.1;
+            }
+            if p == ListRef {
+                pair(vm, value)?.0
+            } else {
+                value
+            }
+        }
+        MakeVector => {
+            let size = index(a)?;
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(size)
+                .map_err(|_| Error::new("vector too large"))?;
+            values.resize(size, b);
+            vm.allocate(Object::Vector(values, true))
+        }
+        Vector => vm.allocate(Object::Vector(vec![a, b], true)),
+        VectorRef => *vector(vm, a)?
+            .get(index(b)?)
+            .ok_or_else(|| Error::new("vector index out of range"))?,
+        StringRef => Value::Character(
+            text(vm, a)?
+                .chars()
+                .nth(index(b)?)
+                .ok_or_else(|| Error::new("string index out of range"))?,
+        ),
+        StringAppend => {
+            let mut result = text(vm, a)?.to_owned();
+            result.push_str(text(vm, b)?);
+            vm.allocate(Object::Text(result))
+        }
+        Eq | Eqv => Value::Boolean(a == b),
+        Equal => return equal(vm, a, b),
+        Append => {
+            let values = list_parts(vm, a)?;
+            values
+                .into_iter()
+                .rfold(b, |tail, value| vm.cons(value, tail))
+        }
+        RaiseError => return Err(Error::new(format!("{} {}", vm.write(a)?, vm.write(b)?))),
+        _ => return Err(arity()),
+    })
+}
+
+pub(crate) fn vector_set(vm: &mut Engine, a: Value, b: Value, c: Value) -> Result<Value> {
+    let i = index(b)?;
+    let Object::Vector(values, true) = vm.object_mut(a)? else {
+        return Err(Error::new("expected a mutable vector"));
+    };
+    *values
+        .get_mut(i)
+        .ok_or_else(|| Error::new("vector index out of range"))? = c;
+    Ok(Value::Unspecified)
+}
+
+pub(crate) fn apply(vm: &mut Engine, p: Primitive, args: &[Value]) -> Result<Value> {
+    use Primitive::*;
+    if p == Values {
+        return Ok(vm.pack_values(args));
+    }
+    match args {
+        [a] => return unary(vm, p, *a),
+        [a, b] => return binary(vm, p, *a, *b),
+        [a, b, c] if p == VectorSet => return vector_set(vm, *a, *b, *c),
+        _ => {}
+    }
+    match p {
+        Add | Mul | Sub | Div | Min | Max => {
+            let (&first, rest) = match args.split_first() {
+                Some(parts) => parts,
+                None if p == Add => return Ok(Value::Integer(0)),
+                None if p == Mul => return Ok(Value::Integer(1)),
+                None => return Err(arity()),
+            };
+            rest.iter().try_fold(first, |a, &b| arithmetic(p, a, b))
+        }
+        NumEq | Lt | Le | Gt | Ge => {
+            if args.len() < 2 {
+                return Err(arity());
+            }
+            for pair in args.windows(2) {
+                if !arithmetic(p, pair[0], pair[1])?.truthy() {
+                    return Ok(Value::Boolean(false));
+                }
+            }
+            Ok(Value::Boolean(true))
+        }
+        List => Ok(vm.list(args.iter().copied())),
+        Vector => Ok(vm.allocate(Object::Vector(args.to_vec(), true))),
+        Append => {
+            let Some((&last, rest)) = args.split_last() else {
+                return Ok(Value::Nil);
+            };
+            rest.iter()
+                .rev()
+                .try_fold(last, |tail, &list| binary(vm, Append, list, tail))
+        }
+        StringAppend => {
+            let mut joined = String::new();
+            for &arg in args {
+                joined.push_str(text(vm, arg)?);
+            }
+            Ok(vm.allocate(Object::Text(joined)))
+        }
+        RaiseError if !args.is_empty() => Err(Error::new(vm.write(args[0])?)),
+        _ => Err(arity()),
+    }
+}

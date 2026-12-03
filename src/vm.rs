@@ -1,0 +1,1195 @@
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use crate::{
+    Error, Result, compiler,
+    primitives::{self, Primitive},
+    reader,
+    specialize::Kernel,
+};
+
+pub(crate) type Reg = u16;
+pub(crate) type Index = u32;
+type Host = dyn Fn(&[Value]) -> Result<Value> + Send + Sync;
+const PACKED_PAIR: Index = 1 << 31;
+pub(crate) const PACKED_END: i64 = i64::MIN;
+
+/// A Scheme value. Heap references are opaque and belong to the originating engine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Value {
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+    Character(char),
+    Nil,
+    Unspecified,
+    Object(ObjectRef),
+    #[doc(hidden)]
+    Primitive(Primitive),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectRef {
+    owner: u32,
+    index: Index,
+    generation: u32,
+}
+
+impl Value {
+    pub fn as_integer(self) -> Result<i64> {
+        match self {
+            Self::Integer(n) => Ok(n),
+            _ => Err(Error::new("expected an exact integer")),
+        }
+    }
+
+    pub(crate) fn truthy(self) -> bool {
+        self != Self::Boolean(false)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Procedure(Value, Option<IntegerLeaf>);
+
+#[derive(Clone, Copy, Debug)]
+struct IntegerLeaf {
+    primitive: Primitive,
+    literal: i64,
+    literal_first: bool,
+}
+
+impl IntegerLeaf {
+    fn recognize(function: &Function) -> Option<Self> {
+        if function.arity != 2 || function.rest || !function.captures.is_empty() {
+            return None;
+        }
+        let [
+            left,
+            right,
+            Op::Binary(out, primitive, a, b),
+            Op::Return(result),
+        ] = function.code.as_slice()
+        else {
+            return None;
+        };
+        if out != result || !matches!(primitive, Primitive::Add | Primitive::Sub | Primitive::Mul) {
+            return None;
+        }
+        let (literal, literal_first) = match (*left, *right) {
+            (Op::Copy(input, 0), Op::Constant(constant, Value::Integer(literal)))
+                if input == *a && constant == *b && input != constant && input >= 2 =>
+            {
+                (literal, false)
+            }
+            (Op::Constant(constant, Value::Integer(literal)), Op::Copy(input, 0))
+                if input == *b && constant == *a && input != constant && constant >= 2 =>
+            {
+                (literal, true)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            primitive: *primitive,
+            literal,
+            literal_first,
+        })
+    }
+
+    #[inline]
+    fn call(self, n: i64) -> Result<i64> {
+        let (a, b) = if self.literal_first {
+            (self.literal, n)
+        } else {
+            (n, self.literal)
+        };
+        let result = match self.primitive {
+            Primitive::Add => a.checked_add(b),
+            Primitive::Sub => a.checked_sub(b),
+            Primitive::Mul => a.checked_mul(b),
+            _ => unreachable!(),
+        };
+        result.ok_or_else(|| Error::new("integer overflow"))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Op {
+    Constant(Reg, Value),
+    Copy(Reg, Reg),
+    Assign(Reg, Reg),
+    Global(Reg, Index),
+    SetGlobal(Index, Reg),
+    Closure(Reg, Index),
+    Jump(usize),
+    JumpFalse(Reg, usize),
+    JumpTrue(Reg, usize),
+    Prim(Reg, Primitive, Reg, Reg),
+    Unpack(Reg, Reg, Reg, bool),
+    Unary(Reg, Primitive, Reg),
+    Binary(Reg, Primitive, Reg, Reg),
+    Call(Reg, Reg, Reg, Reg),
+    Tail(Reg, Reg, Reg),
+    TailValues(Reg, Reg),
+    Kernel(Reg, Index, usize),
+    Return(Reg),
+}
+
+pub(crate) struct Function {
+    pub(crate) code: Vec<Op>,
+    pub(crate) slots: Reg,
+    pub(crate) arity: Reg,
+    pub(crate) rest: bool,
+    pub(crate) captures: Vec<(Reg, Reg)>,
+    pub(crate) kernels: Vec<Kernel>,
+    pub(crate) locals: Vec<Reg>,
+}
+
+pub(crate) enum Object {
+    Vacant,
+    Pair(Value, Value, bool),
+    Vector(Vec<Value>, bool),
+    Text(String),
+    Symbol(String),
+    Closure(Index, Box<[Value]>),
+    Host(Box<Host>),
+    HostI32(fn(i32, i32) -> i32),
+    Cell(Value),
+    Continuation(Continuation),
+    Values(Box<[Value]>),
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    function: Index,
+    ip: usize,
+    base: usize,
+    return_to: Reg,
+}
+
+pub(crate) struct Continuation {
+    frames: Vec<Frame>,
+    registers: Vec<Value>,
+    current: Frame,
+    destination: Option<Reg>,
+}
+
+static NEXT_OWNER: AtomicU32 = AtomicU32::new(1);
+
+/// An independent Scheme runtime with a persistent top-level environment.
+pub struct Engine {
+    owner: u32,
+    pub(crate) functions: Vec<Function>,
+    pub(crate) globals: HashMap<String, Index>,
+    pub(crate) macros: HashMap<String, std::sync::Arc<crate::macros::Transformer>>,
+    pub(crate) syntax_mark: u64,
+    global_values: Vec<Option<Value>>,
+    symbols: HashMap<String, Value>,
+    objects: Vec<Object>,
+    generations: Vec<u32>,
+    free_objects: Vec<Index>,
+    packed: Vec<i64>,
+    packed_generation: u32,
+    packed_overrides: HashMap<Index, (Value, Value)>,
+    registers: Vec<Value>,
+    frames: Vec<Frame>,
+    instruction_limit: Option<u64>,
+    temporary: Option<(usize, usize)>,
+    heap_escaped: bool,
+    call_cc_entry: Option<Index>,
+    call_values_entry: Option<Index>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        Self {
+            owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            functions: Vec::new(),
+            globals: HashMap::new(),
+            macros: HashMap::new(),
+            syntax_mark: 0,
+            global_values: Vec::new(),
+            symbols: HashMap::new(),
+            objects: Vec::new(),
+            generations: Vec::new(),
+            free_objects: Vec::new(),
+            packed: Vec::new(),
+            packed_generation: 0,
+            packed_overrides: HashMap::new(),
+            registers: Vec::new(),
+            frames: Vec::new(),
+            instruction_limit: None,
+            temporary: None,
+            heap_escaped: false,
+            call_cc_entry: None,
+            call_values_entry: None,
+        }
+    }
+
+    /// Cap instructions executed by each subsequent evaluation or call.
+    pub fn set_instruction_limit(&mut self, limit: Option<u64>) {
+        self.instruction_limit = limit;
+    }
+
+    /// Reclaim unreachable heap objects. Include any values and procedures retained
+    /// by the host that should survive this call. Globals and compiled literals are
+    /// retained automatically.
+    pub fn collect(&mut self, values: &[Value], procedures: &[Procedure]) {
+        let mut marked = vec![false; self.objects.len()];
+        let mut packed_marked = std::collections::HashSet::new();
+        let mut pending = Vec::from(values);
+        pending.extend(procedures.iter().map(|procedure| procedure.0));
+        pending.extend(self.global_values.iter().flatten().copied());
+        pending.extend(self.symbols.values().copied());
+        pending.extend(
+            self.functions
+                .iter()
+                .flat_map(|function| &function.code)
+                .filter_map(|op| match op {
+                    Op::Constant(_, value) => Some(*value),
+                    _ => None,
+                }),
+        );
+        while let Some(value) = pending.pop() {
+            let Ok(index) = self.object_index(value) else {
+                continue;
+            };
+            if index & PACKED_PAIR != 0 {
+                if packed_marked.insert(index & !PACKED_PAIR)
+                    && let Ok((car, cdr)) = self.pair(value)
+                {
+                    pending.extend([car, cdr]);
+                }
+                continue;
+            }
+            if std::mem::replace(&mut marked[index as usize], true) {
+                continue;
+            }
+            match &self.objects[index as usize] {
+                Object::Pair(a, d, _) => pending.extend([*a, *d]),
+                Object::Vector(values, _) => pending.extend(values),
+                Object::Closure(_, captures) => pending.extend(captures),
+                Object::Cell(value) => pending.push(*value),
+                Object::Continuation(continuation) => pending.extend(&continuation.registers),
+                Object::Values(values) => pending.extend(values),
+                _ => {}
+            }
+        }
+        for (index, (object, marked)) in self.objects.iter_mut().zip(marked).enumerate() {
+            if !marked && !matches!(object, Object::Vacant) {
+                *object = Object::Vacant;
+                if let Some(generation) = self.generations[index].checked_add(1) {
+                    self.generations[index] = generation;
+                    self.free_objects.push(index as Index);
+                }
+            }
+        }
+        self.packed_overrides
+            .retain(|index, _| packed_marked.contains(index));
+        if packed_marked.is_empty()
+            && !self.packed.is_empty()
+            && let Some(generation) = self.packed_generation.checked_add(1)
+        {
+            self.packed.clear();
+            self.packed_generation = generation;
+        }
+    }
+
+    /// Read, compile, and evaluate source in the top-level environment.
+    pub fn eval(&mut self, source: &str) -> Result<Value> {
+        let datums = reader::read(source)?;
+        let function = compiler::compile(self, &datums)?;
+        let slots = self.initialize(function, &[], 0)?;
+        self.run(function, slots)
+    }
+
+    /// Install a host function accepting Scheme values.
+    pub fn register(
+        &mut self,
+        name: &str,
+        host: impl Fn(&[Value]) -> Result<Value> + Send + Sync + 'static,
+    ) {
+        let value = self.allocate(Object::Host(Box::new(host)));
+        let index = self.global_slot(name);
+        self.global_values[index as usize] = Some(value);
+    }
+
+    /// Install a fixed-arity host function taking and returning 32-bit integers.
+    pub fn register_i32(&mut self, name: &str, host: fn(i32, i32) -> i32) {
+        let value = self.allocate(Object::HostI32(host));
+        let index = self.global_slot(name);
+        self.global_values[index as usize] = Some(value);
+    }
+
+    /// Resolve a callable binding once for subsequent calls.
+    pub fn procedure(&self, name: &str) -> Result<Procedure> {
+        let value = match self.globals.get(name) {
+            Some(&index) => self.global(index)?,
+            None => Primitive::find(name)
+                .map(Value::Primitive)
+                .ok_or_else(|| Error::new(format!("unbound procedure: {name}")))?,
+        };
+        match value {
+            Value::Primitive(_) => Ok(Procedure(value, None)),
+            Value::Object(_) => match self.object(value)? {
+                Object::Closure(function, _) => Ok(Procedure(
+                    value,
+                    IntegerLeaf::recognize(&self.functions[*function as usize]),
+                )),
+                Object::Host(_) | Object::HostI32(_) | Object::Continuation(_) => {
+                    Ok(Procedure(value, None))
+                }
+                _ => Err(Error::new("expected a procedure")),
+            },
+            _ => Err(Error::new("expected a procedure")),
+        }
+    }
+
+    pub fn call(&mut self, procedure: Procedure, args: &[Value]) -> Result<Value> {
+        let mut applied = Vec::new();
+        let mut callee = self.callee(procedure.0)?;
+        let mut inputs = args;
+        while matches!(callee, Callee::Primitive(Primitive::Apply)) {
+            let (target, expanded) = self.expand_apply(inputs)?;
+            callee = self.callee(target)?;
+            applied = expanded;
+            inputs = &applied;
+        }
+        let result = match callee {
+            Callee::Scheme(function, object) => {
+                let start = self.initialize(function, inputs, 0)?;
+                self.copy_captures(function, object, 0);
+                self.run(function, start)
+            }
+            Callee::Primitive(Primitive::CallCc) => {
+                let [target] = inputs else {
+                    return Err(Error::new("call/cc expects one procedure"));
+                };
+                let function = *self.call_cc_entry.get_or_insert_with(|| {
+                    let id = self.functions.len() as Index;
+                    self.functions.push(Function {
+                        code: vec![Op::Tail(0, 1, 1)],
+                        slots: 2,
+                        arity: 2,
+                        rest: false,
+                        captures: Vec::new(),
+                        kernels: Vec::new(),
+                        locals: Vec::new(),
+                    });
+                    id
+                });
+                let args = [Value::Primitive(Primitive::CallCc), *target];
+                let slots = self.initialize(function, &args, 0)?;
+                self.run(function, slots)
+            }
+            Callee::Primitive(Primitive::CallWithValues) => {
+                let function = self.call_values_function();
+                let slots = self.initialize(function, inputs, 0)?;
+                self.run(function, slots)
+            }
+            Callee::Primitive(p) => primitives::apply(self, p, inputs),
+            Callee::Continuation(object) => {
+                let value = self.pack_values(inputs);
+                let (frame, destination) = self.restore(object);
+                self.resume(frame, destination, value)
+            }
+            Callee::Host(index) => {
+                self.heap_escaped = true;
+                let Object::Host(host) = &self.objects[index as usize] else {
+                    unreachable!()
+                };
+                host(inputs)
+            }
+            Callee::HostI32(host) => invoke_i32(host, inputs),
+        };
+        drop(applied);
+        result
+    }
+
+    pub(crate) fn pack_values(&mut self, values: &[Value]) -> Value {
+        match values {
+            [value] => *value,
+            _ => self.allocate(Object::Values(values.into())),
+        }
+    }
+
+    fn call_values_function(&mut self) -> Index {
+        *self.call_values_entry.get_or_insert_with(|| {
+            let id = self.functions.len() as Index;
+            self.functions.push(Function {
+                code: vec![Op::Call(2, 0, 0, 0), Op::TailValues(1, 2)],
+                slots: 3,
+                arity: 2,
+                rest: false,
+                captures: Vec::new(),
+                kernels: Vec::new(),
+                locals: Vec::new(),
+            });
+            id
+        })
+    }
+
+    /// Build transient inputs and call a procedure returning an exact integer.
+    pub fn call_i32_list(&mut self, procedure: Procedure, n: i32, items: &[i32]) -> Result<i64> {
+        if items.is_empty()
+            && self.instruction_limit.is_none()
+            && let Some(leaf) = procedure.1
+        {
+            self.object_index(procedure.0)?;
+            return leaf.call(i64::from(n));
+        }
+        self.call_with_temporary_heap(|vm| {
+            let list = vm.packed_list(items);
+            vm.call(procedure, &[Value::Integer(i64::from(n)), list])?
+                .as_integer()
+        })
+    }
+
+    /// Build transient inputs as lists and return an exact integer.
+    pub fn call_i32_events<const N: usize>(
+        &mut self,
+        procedure: Procedure,
+        n: i32,
+        events: &[[i32; N]],
+    ) -> Result<i64> {
+        self.call_with_temporary_heap(|vm| {
+            let list = events.iter().rev().fold(Value::Nil, |tail, event| {
+                let event = vm.list(event.iter().map(|&n| Value::Integer(i64::from(n))));
+                vm.cons(event, tail)
+            });
+            vm.call(procedure, &[Value::Integer(i64::from(n)), list])?
+                .as_integer()
+        })
+    }
+
+    fn call_with_temporary_heap(
+        &mut self,
+        call: impl FnOnce(&mut Self) -> Result<i64>,
+    ) -> Result<i64> {
+        let start = (self.objects.len(), self.packed.len());
+        self.temporary = Some(start);
+        self.heap_escaped = false;
+        let result = call(self);
+        self.temporary = None;
+        if !self.heap_escaped {
+            self.objects.truncate(start.0);
+            self.packed.truncate(start.1);
+            self.packed_overrides
+                .retain(|&index, _| (index as usize) < start.1);
+        }
+        result
+    }
+
+    pub fn cons(&mut self, car: Value, cdr: Value) -> Value {
+        self.allocate(Object::Pair(car, cdr, true))
+    }
+
+    pub fn list(&mut self, items: impl DoubleEndedIterator<Item = Value>) -> Value {
+        items.rfold(Value::Nil, |tail, value| self.cons(value, tail))
+    }
+
+    fn packed_list(&mut self, items: &[i32]) -> Value {
+        if items.is_empty() {
+            return Value::Nil;
+        }
+        let start = self.packed.len();
+        assert!(
+            start + items.len() < PACKED_PAIR as usize,
+            "pair index overflow"
+        );
+        self.packed.reserve(items.len() + 1);
+        self.packed.extend(items.iter().map(|&n| i64::from(n)));
+        self.packed.push(PACKED_END);
+        self.packed_reference(start as Index)
+    }
+
+    fn packed_reference(&self, index: Index) -> Value {
+        Value::Object(ObjectRef {
+            owner: self.owner,
+            index: PACKED_PAIR | index,
+            generation: self.packed_generation,
+        })
+    }
+
+    pub(crate) fn packed_offset(&self, value: Value) -> Option<Index> {
+        let index = self.object_index(value).ok()?;
+        (index & PACKED_PAIR != 0).then_some(index & !PACKED_PAIR)
+    }
+
+    pub(crate) fn pair(&self, value: Value) -> Result<(Value, Value)> {
+        if let Some(index) = self.packed_offset(value) {
+            if let Some(&pair) = self.packed_overrides.get(&index) {
+                return Ok(pair);
+            }
+            let next = index as usize + 1;
+            let (Some(&item), Some(&tail)) =
+                (self.packed.get(index as usize), self.packed.get(next))
+            else {
+                return Err(Error::new("invalid pair"));
+            };
+            if item == PACKED_END {
+                return Err(Error::new("invalid pair"));
+            }
+            return Ok((
+                Value::Integer(item),
+                if tail == PACKED_END {
+                    Value::Nil
+                } else {
+                    self.packed_reference(index + 1)
+                },
+            ));
+        }
+        match self.object(value)? {
+            Object::Pair(a, d, _) => Ok((*a, *d)),
+            _ => Err(Error::new("expected a pair")),
+        }
+    }
+
+    pub(crate) fn set_pair(&mut self, pair: Value, value: Value, car: bool) -> Result<Value> {
+        if let Some(index) = self.packed_offset(pair) {
+            let (a, d) = self.pair(pair)?;
+            if self
+                .temporary
+                .is_some_and(|(_, start)| (index as usize) < start)
+            {
+                self.heap_escaped = true;
+            }
+            self.packed_overrides
+                .insert(index, if car { (value, d) } else { (a, value) });
+        } else {
+            match self.object_mut(pair)? {
+                Object::Pair(a, d, true) => {
+                    if car {
+                        *a = value
+                    } else {
+                        *d = value
+                    }
+                }
+                _ => return Err(Error::new("expected a mutable pair")),
+            }
+        }
+        Ok(Value::Unspecified)
+    }
+
+    pub(crate) fn packed_vector_parts(
+        &mut self,
+        list: Value,
+        vector: Value,
+    ) -> Option<(Index, &[i64], &mut [Value])> {
+        if !self.packed_overrides.is_empty() {
+            return None;
+        }
+        let offset = self.packed_offset(list)?;
+        let index = self.object_index(vector).ok()? as usize;
+        let Object::Vector(values, true) = self.objects.get_mut(index)? else {
+            return None;
+        };
+        if self.temporary.is_some_and(|(start, _)| index < start) {
+            self.heap_escaped = true;
+        }
+        Some((offset, self.packed.get(offset as usize..)?, values))
+    }
+
+    pub(crate) fn packed_tail(&self, offset: Index) -> Value {
+        if self.packed[offset as usize] == PACKED_END {
+            Value::Nil
+        } else {
+            self.packed_reference(offset)
+        }
+    }
+
+    /// Format a Scheme value using readable datum syntax where available.
+    pub fn write(&self, value: Value) -> Result<String> {
+        let mut output = String::new();
+        self.write_into(value, &mut output, 0)?;
+        Ok(output)
+    }
+
+    fn write_into(&self, value: Value, out: &mut String, depth: usize) -> Result<()> {
+        use std::fmt::Write;
+        if depth >= 192 {
+            return Err(Error::new("datum nesting limit or cycle"));
+        }
+        match value {
+            Value::Integer(n) => write!(out, "{n}").unwrap(),
+            Value::Float(n) => write!(out, "{n:?}").unwrap(),
+            Value::Boolean(b) => out.push_str(if b { "#t" } else { "#f" }),
+            Value::Character(c) => match c {
+                ' ' => out.push_str("#\\space"),
+                '\n' => out.push_str("#\\newline"),
+                _ => write!(out, "#\\{c}").unwrap(),
+            },
+            Value::Nil => out.push_str("()"),
+            Value::Unspecified => out.push_str("#<unspecified>"),
+            Value::Primitive(_) => out.push_str("#<procedure>"),
+            Value::Object(_) => {
+                if let Ok((car, cdr)) = self.pair(value) {
+                    out.push('(');
+                    self.write_into(car, out, depth + 1)?;
+                    let mut rest = cdr;
+                    let mut seen = std::collections::HashSet::new();
+                    while rest != Value::Nil {
+                        if let Ok((car, cdr)) = self.pair(rest) {
+                            if let Value::Object(reference) = rest
+                                && !seen.insert(reference.index)
+                            {
+                                return Err(Error::new("cannot write a cyclic list"));
+                            }
+                            out.push(' ');
+                            self.write_into(car, out, depth + 1)?;
+                            rest = cdr;
+                            continue;
+                        }
+                        out.push_str(" . ");
+                        self.write_into(rest, out, depth + 1)?;
+                        break;
+                    }
+                    out.push(')');
+                    return Ok(());
+                }
+                match self.object(value)? {
+                    Object::Vector(values, _) => {
+                        out.push_str("#(");
+                        for (i, value) in values.iter().enumerate() {
+                            if i != 0 {
+                                out.push(' ');
+                            }
+                            self.write_into(*value, out, depth + 1)?;
+                        }
+                        out.push(')');
+                    }
+                    Object::Text(s) => write!(out, "{s:?}").unwrap(),
+                    Object::Symbol(s) => out.push_str(s),
+                    Object::Values(_) => out.push_str("#<multiple values>"),
+                    _ => out.push_str("#<procedure>"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn global_slot(&mut self, name: &str) -> Index {
+        if let Some(&slot) = self.globals.get(name) {
+            return slot;
+        }
+        let slot = self.global_values.len() as Index;
+        self.globals.insert(name.to_owned(), slot);
+        self.global_values
+            .push(Primitive::find(name).map(Value::Primitive));
+        slot
+    }
+
+    fn global(&self, index: Index) -> Result<Value> {
+        self.global_values[index as usize].ok_or_else(|| Error::new("unbound global variable"))
+    }
+
+    pub(crate) fn allocate(&mut self, object: Object) -> Value {
+        if self.temporary.is_none()
+            && let Some(index) = self.free_objects.pop()
+        {
+            self.objects[index as usize] = object;
+            return Value::Object(ObjectRef {
+                owner: self.owner,
+                index,
+                generation: self.generations[index as usize],
+            });
+        }
+        let index = self
+            .objects
+            .len()
+            .try_into()
+            .expect("object index overflow");
+        assert!(index < PACKED_PAIR, "object index overflow");
+        self.objects.push(object);
+        let generation = match self.generations.get(index as usize) {
+            Some(&generation) => generation,
+            None => {
+                self.generations.push(0);
+                0
+            }
+        };
+        Value::Object(ObjectRef {
+            owner: self.owner,
+            index,
+            generation,
+        })
+    }
+
+    pub(crate) fn symbol(&mut self, name: &str) -> Value {
+        if let Some(&value) = self.symbols.get(name) {
+            return value;
+        }
+        let value = self.allocate(Object::Symbol(name.to_owned()));
+        self.heap_escaped = true;
+        self.symbols.insert(name.to_owned(), value);
+        value
+    }
+
+    fn object_index(&self, value: Value) -> Result<Index> {
+        match value {
+            Value::Object(reference) if reference.owner == self.owner => {
+                let index = reference.index as usize;
+                if reference.index & PACKED_PAIR != 0 {
+                    if reference.generation == self.packed_generation
+                        && (index & !(PACKED_PAIR as usize)) < self.packed.len()
+                    {
+                        return Ok(reference.index);
+                    }
+                } else if self.generations.get(index) == Some(&reference.generation)
+                    && self
+                        .objects
+                        .get(index)
+                        .is_some_and(|object| !matches!(object, Object::Vacant))
+                {
+                    return Ok(reference.index);
+                }
+                Err(Error::new("expired object"))
+            }
+            _ => Err(Error::new("expected an object belonging to this engine")),
+        }
+    }
+
+    pub(crate) fn object(&self, value: Value) -> Result<&Object> {
+        let index = self.object_index(value)?;
+        self.objects
+            .get(index as usize)
+            .ok_or_else(|| Error::new("expired object"))
+    }
+
+    pub(crate) fn object_mut(&mut self, value: Value) -> Result<&mut Object> {
+        let index = self.object_index(value)?;
+        if self
+            .temporary
+            .is_some_and(|(start, _)| (index as usize) < start)
+        {
+            self.heap_escaped = true;
+        }
+        self.objects
+            .get_mut(index as usize)
+            .ok_or_else(|| Error::new("expired object"))
+    }
+
+    fn callee(&self, value: Value) -> Result<Callee> {
+        if let Value::Primitive(p) = value {
+            return Ok(Callee::Primitive(p));
+        }
+        let index = self
+            .object_index(value)
+            .map_err(|_| Error::new("expected a procedure"))?;
+        match self
+            .objects
+            .get(index as usize)
+            .ok_or_else(|| Error::new("expected a procedure"))?
+        {
+            Object::Closure(function, _) => Ok(Callee::Scheme(*function, index)),
+            Object::Host(_) => Ok(Callee::Host(index)),
+            Object::HostI32(host) => Ok(Callee::HostI32(*host)),
+            Object::Continuation(_) => Ok(Callee::Continuation(index)),
+            _ => Err(Error::new("expected a procedure")),
+        }
+    }
+
+    fn deref(&self, value: Value) -> Value {
+        if matches!(value, Value::Object(_))
+            && let Ok(Object::Cell(inner)) = self.object(value)
+        {
+            return *inner;
+        }
+        value
+    }
+
+    fn expand_apply(&self, args: &[Value]) -> Result<(Value, Vec<Value>)> {
+        let Some((&target, args)) = args.split_first() else {
+            return Err(Error::new("apply expects a procedure and a list"));
+        };
+        let Some((&list, direct)) = args.split_last() else {
+            return Err(Error::new("apply expects a final list argument"));
+        };
+        let mut inputs = direct.to_vec();
+        inputs.extend(primitives::list_parts(self, list)?);
+        Ok((target, inputs))
+    }
+
+    pub(crate) fn read_register(&self, index: usize) -> Value {
+        self.deref(self.registers[index])
+    }
+
+    pub(crate) fn replace_register(&mut self, index: usize, value: Value) {
+        self.registers[index] = value;
+    }
+
+    pub(crate) fn has_instruction_limit(&self) -> bool {
+        self.instruction_limit.is_some()
+    }
+
+    pub(crate) fn host_i32(&self, index: Index) -> Option<fn(i32, i32) -> i32> {
+        match self.object(self.global(index).ok()?).ok()? {
+            Object::HostI32(host) => Some(*host),
+            _ => None,
+        }
+    }
+
+    fn capture(&mut self, index: usize) -> Value {
+        let value = self.registers[index];
+        if matches!(value, Value::Object(_)) && matches!(self.object(value), Ok(Object::Cell(_))) {
+            return value;
+        }
+        let cell = self.allocate(Object::Cell(value));
+        self.registers[index] = cell;
+        cell
+    }
+
+    fn continuation(&mut self, frame: Frame, destination: Option<Reg>) -> Value {
+        for index in 0..=self.frames.len() {
+            let active = self.frames.get(index).copied().unwrap_or(frame);
+            let function = active.function as usize;
+            for index in 0..self.functions[function].locals.len() {
+                let local = self.functions[function].locals[index];
+                self.capture(active.base + usize::from(local));
+            }
+        }
+        self.allocate(Object::Continuation(Continuation {
+            frames: self.frames.clone(),
+            registers: self.registers.clone(),
+            current: frame,
+            destination,
+        }))
+    }
+
+    fn restore(&mut self, index: Index) -> (Frame, Option<Reg>) {
+        let Object::Continuation(continuation) = &self.objects[index as usize] else {
+            unreachable!()
+        };
+        self.frames.clone_from(&continuation.frames);
+        self.registers.clone_from(&continuation.registers);
+        (continuation.current, continuation.destination)
+    }
+
+    fn resume(&mut self, frame: Frame, destination: Option<Reg>, value: Value) -> Result<Value> {
+        let frame = match destination {
+            Some(dest) => {
+                self.registers[frame.base + usize::from(dest)] = value;
+                frame
+            }
+            None => match self.unwind(frame, value) {
+                Some(parent) => parent,
+                None => return Ok(value),
+            },
+        };
+        let slots = usize::from(self.functions[frame.function as usize].slots);
+        let result = self.dispatch(frame, slots);
+        self.registers.clear();
+        result
+    }
+
+    fn unwind(&mut self, frame: Frame, value: Value) -> Option<Frame> {
+        self.registers.truncate(frame.base);
+        let caller = self.frames.pop()?;
+        self.registers[caller.base + usize::from(frame.return_to)] = value;
+        Some(caller)
+    }
+
+    fn initialize(&mut self, function: Index, args: &[Value], base: usize) -> Result<usize> {
+        let definition = &self.functions[function as usize];
+        let arity = definition.arity as usize;
+        let slots = definition.slots as usize;
+        let rest = definition.rest;
+        if args.len() < arity || (!rest && args.len() != arity) {
+            return Err(Error::new("wrong number of arguments"));
+        }
+        self.registers.resize(base + slots, Value::Unspecified);
+        self.registers[base..base + arity].copy_from_slice(&args[..arity]);
+        if rest {
+            let list = self.list(args[arity..].iter().copied());
+            self.registers[base + arity] = list;
+        }
+        Ok(slots)
+    }
+
+    fn copy_captures(&mut self, function: Index, object: Index, base: usize) {
+        let Object::Closure(_, captures) = &self.objects[object as usize] else {
+            unreachable!()
+        };
+        for (&(target, _), value) in self.functions[function as usize]
+            .captures
+            .iter()
+            .zip(captures)
+        {
+            self.registers[base + target as usize] = *value;
+        }
+    }
+
+    fn run(&mut self, function: Index, slots: usize) -> Result<Value> {
+        self.frames.clear();
+        let frame = Frame {
+            function,
+            ip: 0,
+            base: 0,
+            return_to: 0,
+        };
+        let result = self.dispatch(frame, slots);
+        // Registers can contain cells, so a new call always starts with clean slots.
+        self.registers.clear();
+        result
+    }
+
+    fn dispatch(&mut self, mut frame: Frame, mut slots: usize) -> Result<Value> {
+        let mut args = Vec::new();
+        let mut remaining = self.instruction_limit.unwrap_or(u64::MAX);
+        loop {
+            if remaining == 0 {
+                return Err(Error::new("instruction limit exceeded"));
+            }
+            remaining -= 1;
+            let op = self.functions[frame.function as usize].code[frame.ip];
+            frame.ip += 1;
+            let base = frame.base;
+            let at = |reg: Reg| base + reg as usize;
+            match op {
+                Op::Call(..) | Op::Tail(..) | Op::TailValues(..) | Op::Return(_) => {}
+                Op::Constant(out, value) => self.registers[at(out)] = value,
+                Op::Copy(out, input) => {
+                    self.registers[at(out)] = self.deref(self.registers[at(input)])
+                }
+                Op::Assign(out, input) => {
+                    let value = self.registers[at(input)];
+                    let previous = self.registers[at(out)];
+                    if matches!(previous, Value::Object(_))
+                        && let Ok(Object::Cell(inner)) = self.object_mut(previous)
+                    {
+                        *inner = value;
+                    } else {
+                        self.registers[at(out)] = value;
+                    }
+                }
+                Op::Global(out, global) => self.registers[at(out)] = self.global(global)?,
+                Op::SetGlobal(global, input) => {
+                    self.heap_escaped = true;
+                    self.global_values[global as usize] = Some(self.registers[at(input)]);
+                }
+                Op::Closure(out, function) => {
+                    let count = self.functions[function as usize].captures.len();
+                    let mut captures = Vec::with_capacity(count);
+                    for index in 0..count {
+                        let source = self.functions[function as usize].captures[index].1;
+                        captures.push(self.capture(at(source)));
+                    }
+                    self.registers[at(out)] =
+                        self.allocate(Object::Closure(function, captures.into_boxed_slice()));
+                }
+                Op::Jump(ip) => frame.ip = ip,
+                Op::Kernel(out, kernel, end) => {
+                    let kernel = self.functions[frame.function as usize].kernels[kernel as usize];
+                    if let Some(value) = kernel.run(self, base)? {
+                        self.registers[at(out)] = value;
+                        frame.ip = end;
+                    }
+                }
+                Op::JumpFalse(reg, ip) => {
+                    if !self.registers[at(reg)].truthy() {
+                        frame.ip = ip;
+                    }
+                }
+                Op::JumpTrue(reg, ip) => {
+                    if self.registers[at(reg)].truthy() {
+                        frame.ip = ip;
+                    }
+                }
+                Op::Prim(out, p, first, count) => {
+                    args.clear();
+                    args.extend_from_slice(&self.registers[at(first)..at(first) + count as usize]);
+                    self.registers[at(out)] = primitives::apply(self, p, &args)?;
+                }
+                Op::Unpack(input, first, count, rest) => {
+                    let value = self.registers[at(input)];
+                    let first = at(first);
+                    let count = usize::from(count);
+                    args.clear();
+                    if matches!(value, Value::Object(_))
+                        && let Ok(Object::Values(values)) = self.object(value)
+                    {
+                        args.extend_from_slice(values);
+                    } else {
+                        args.push(value);
+                    }
+                    if args.len() < count || (!rest && args.len() != count) {
+                        return Err(Error::new("wrong number of values"));
+                    }
+                    self.registers[first..first + count].copy_from_slice(&args[..count]);
+                    if rest {
+                        self.registers[first + count] = self.list(args[count..].iter().copied());
+                    }
+                }
+                Op::Unary(out, p, input) => {
+                    self.registers[at(out)] =
+                        primitives::unary(self, p, self.registers[at(input)])?;
+                }
+                Op::Binary(out, p, left, right) => {
+                    self.registers[at(out)] = primitives::binary(
+                        self,
+                        p,
+                        self.registers[at(left)],
+                        self.registers[at(right)],
+                    )?;
+                }
+            }
+            let result = match op {
+                Op::Call(..) | Op::Tail(..) | Op::TailValues(..) => {
+                    let single;
+                    let spread;
+                    let (dest, callee, mut inputs) = match op {
+                        Op::Call(out, callee, first, count) => (
+                            Some(out),
+                            callee,
+                            &self.registers[at(first)..at(first) + count as usize],
+                        ),
+                        Op::Tail(callee, first, count) => (
+                            None,
+                            callee,
+                            &self.registers[at(first)..at(first) + count as usize],
+                        ),
+                        Op::TailValues(callee, input) => {
+                            let value = self.registers[at(input)];
+                            let inputs: &[Value] = if let Value::Object(_) = value
+                                && let Ok(Object::Values(values)) = self.object(value)
+                            {
+                                spread = values.to_vec();
+                                &spread
+                            } else {
+                                single = [value];
+                                &single
+                            };
+                            (None, callee, inputs)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let mut callee = self.callee(self.registers[at(callee)])?;
+                    let mut applied = Vec::new();
+                    loop {
+                        match callee {
+                            Callee::Primitive(Primitive::Apply) => {
+                                let (target, expanded) = self.expand_apply(inputs)?;
+                                callee = self.callee(target)?;
+                                applied = expanded;
+                            }
+                            Callee::Primitive(Primitive::CallCc) => {
+                                let [target] = inputs else {
+                                    return Err(Error::new("call/cc expects one procedure"));
+                                };
+                                callee = self.callee(*target)?;
+                                applied = vec![self.continuation(frame, dest)];
+                            }
+                            _ => break,
+                        }
+                        inputs = &applied;
+                    }
+                    let value = match callee {
+                        Callee::Scheme(..) | Callee::Primitive(Primitive::CallWithValues) => {
+                            args.clear();
+                            args.extend_from_slice(inputs);
+                            let (function, object) = match callee {
+                                Callee::Scheme(function, object) => (function, Some(object)),
+                                _ => (self.call_values_function(), None),
+                            };
+                            let (base, return_to) = if let Some(out) = dest {
+                                self.frames.push(frame);
+                                (base + slots, out)
+                            } else {
+                                self.registers.truncate(base);
+                                (base, frame.return_to)
+                            };
+                            slots = self.initialize(function, &args, base)?;
+                            if let Some(object) = object {
+                                self.copy_captures(function, object, base);
+                            }
+                            frame = Frame {
+                                function,
+                                ip: 0,
+                                base,
+                                return_to,
+                            };
+                            continue;
+                        }
+                        Callee::Host(index) => {
+                            args.clear();
+                            args.extend_from_slice(inputs);
+                            self.heap_escaped = true;
+                            let Object::Host(host) = &self.objects[index as usize] else {
+                                unreachable!()
+                            };
+                            host(&args)?
+                        }
+                        Callee::HostI32(host) => invoke_i32(host, inputs)?,
+                        Callee::Primitive(p) => {
+                            args.clear();
+                            args.extend_from_slice(inputs);
+                            primitives::apply(self, p, &args)?
+                        }
+                        Callee::Continuation(object) => {
+                            args.clear();
+                            args.extend_from_slice(inputs);
+                            let value = self.pack_values(&args);
+                            let (current, destination) = self.restore(object);
+                            frame = match destination {
+                                Some(out) => {
+                                    self.registers[current.base + usize::from(out)] = value;
+                                    current
+                                }
+                                None => match self.unwind(current, value) {
+                                    Some(caller) => caller,
+                                    None => return Ok(value),
+                                },
+                            };
+                            slots = usize::from(self.functions[frame.function as usize].slots);
+                            continue;
+                        }
+                    };
+                    drop(applied);
+                    if let Some(out) = dest {
+                        self.registers[at(out)] = value;
+                        continue;
+                    }
+                    Some(value)
+                }
+                Op::Return(input) => Some(self.registers[at(input)]),
+                _ => continue,
+            };
+            if let Some(value) = result {
+                let Some(caller) = self.unwind(frame, value) else {
+                    return Ok(value);
+                };
+                frame = caller;
+                slots = self.functions[frame.function as usize].slots as usize;
+            }
+        }
+    }
+}
+
+enum Callee {
+    Scheme(Index, Index),
+    Host(Index),
+    HostI32(fn(i32, i32) -> i32),
+    Primitive(Primitive),
+    Continuation(Index),
+}
+
+fn invoke_i32(host: fn(i32, i32) -> i32, args: &[Value]) -> Result<Value> {
+    let [left, right] = args else {
+        return Err(Error::new("wrong number of arguments"));
+    };
+    let narrow = |value: Value| {
+        i32::try_from(value.as_integer()?)
+            .map_err(|_| Error::new("expected a 32-bit exact integer"))
+    };
+    Ok(Value::Integer(i64::from(host(
+        narrow(*left)?,
+        narrow(*right)?,
+    ))))
+}

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+if [[ -v SCRIPT_BENCH_ROOT ]]; then
+    suite=$(realpath -- "$SCRIPT_BENCH_ROOT")
+else
+    trunk=$(git -C "$project" worktree list --porcelain | sed -n '1s/^worktree //p')
+    suite=$(realpath -- "$trunk/../script-bench")
+fi
+build=$(mktemp -d "${TMPDIR:-/tmp}/rust-scheme-bench.XXXXXXXX")
+trap 'rm -- "$build/Cargo.toml" "$build/Cargo.lock"; rmdir -- "$build"' EXIT
+cp -- "$suite/Cargo.lock" "$build/Cargo.lock"
+python3 - "$project" "$suite" "$build" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+project, suite, build = map(Path, sys.argv[1:])
+q = lambda path: json.dumps(str(path))
+(build / "Cargo.toml").write_text(f"""
+[package]
+name = "script-bench-rust-scheme"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "script-bench-rust-scheme"
+path = {q(project / "bench/adapter.rs")}
+
+[dependencies]
+anyhow = "1"
+scheme = {{ path = {q(project)} }}
+script-bench = {{ path = {q(suite)} }}
+""")
+PY
+SCRIPT_BENCH_ROOT="$suite" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$project/target/bench}" \
+    cargo run --quiet --release --manifest-path "$build/Cargo.toml" -- "$@"

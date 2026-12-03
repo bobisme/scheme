@@ -1,0 +1,286 @@
+use scheme::{Engine, Value};
+
+fn evaluate(source: &str) -> Value {
+    Engine::new().eval(source).unwrap()
+}
+
+#[test]
+fn closures_share_locations_and_tail_calls_reuse_frames() {
+    assert_eq!(
+        evaluate(
+            "(define (make x)
+               (define (bump d) (set! x (+ x d)) x)
+               bump)
+             (define a (make 3))
+             (define b (make 20))
+             (a 5)
+             (let loop ((i 100000) (n 0))
+               (if (= i 0) (+ n (a 2) (b 4))
+                   (apply loop (list (- i 1) (+ n 1)))))"
+        ),
+        Value::Integer(100034)
+    );
+}
+
+#[test]
+fn continuation_can_be_called_multiple_times_with_shared_state() {
+    let mut vm = Engine::new();
+    let source = "(define saved #f)
+                  (let ((x 0))
+                    (call/cc (lambda (k) (set! saved k)))
+                    (set! x (+ x 1))
+                    x)";
+    assert_eq!(vm.eval(source).unwrap(), Value::Integer(1));
+    assert_eq!(vm.eval("(saved #f)").unwrap(), Value::Integer(2));
+    let saved = vm.procedure("saved").unwrap();
+    vm.collect(&[], &[saved]);
+    assert_eq!(vm.call(saved, &[Value::Nil]).unwrap(), Value::Integer(3));
+    assert_eq!(
+        vm.eval("(+ 10 (call/cc (lambda (k) (+ 1 (k 4)))))")
+            .unwrap(),
+        Value::Integer(14)
+    );
+}
+
+#[test]
+fn packed_arguments_have_normal_pair_identity_and_mutation() {
+    let mut vm = Engine::new();
+    vm.eval(
+        "(define stored #f)
+             (define (run n data)
+               (if (null? data)
+                   (if (pair? stored) (+ (car stored) (cadr stored)) 0)
+                   (begin (set-car! data n) (set! stored data)
+                          (if (equal? data (list n 11)) 1 0))))",
+    )
+    .unwrap();
+    let run = vm.procedure("run").unwrap();
+    assert_eq!(vm.call_i32_list(run, 42, &[10, 11]).unwrap(), 1);
+    vm.collect(&[], &[run]);
+    assert_eq!(vm.call_i32_list(run, 0, &[]).unwrap(), 53);
+}
+
+#[test]
+fn collection_preserves_roots_and_rejects_reused_handles() {
+    let mut vm = Engine::new();
+    let stale = vm.eval("(cons 1 2)").unwrap();
+    let root = vm.eval("(cons 'answer 42)").unwrap();
+    vm.collect(&[root], &[]);
+    let fresh = vm.cons(Value::Integer(5), Value::Nil);
+    assert_eq!(vm.write(root).unwrap(), "(answer . 42)");
+    assert_eq!(vm.write(fresh).unwrap(), "(5)");
+    assert!(vm.write(stale).is_err());
+}
+
+#[test]
+fn optimized_modular_folds_agree_with_the_vm_across_domains() {
+    let mut vm = Engine::new();
+    for (a, b) in [
+        (3, 257),
+        (31, 65521),
+        (0, 1),
+        (11, 65536),
+        (-2, -7),
+        (56, 11111),
+        (2_147_483_648i64, 4_294_967_295i64),
+    ] {
+        vm.eval(&format!(
+            "(define (run end unused)
+               (let recurse ((i 0) (sum 7))
+                 (if (= end i) sum
+                   (recurse (+ i 1) (modulo (+ (* sum {a}) i) {b})))))"
+        ))
+        .unwrap();
+        let run = vm.procedure("run").unwrap();
+        for count in [0, 1, 8, 97, 4096] {
+            vm.set_instruction_limit(None);
+            let fast = vm.call_i32_list(run, count, &[]).unwrap();
+            vm.set_instruction_limit(Some(400_000));
+            assert_eq!(vm.call_i32_list(run, count, &[]).unwrap(), fast);
+        }
+    }
+    vm.set_instruction_limit(None);
+    vm.eval(
+        "(define (run stop start)
+                (let next ((i start) (acc 5))
+                  (if (= i stop) acc
+                    (next (+ i 1) (modulo (+ (* acc 1) i) 65521)))))",
+    )
+    .unwrap();
+    let run = vm.procedure("run").unwrap();
+    let start = 19i64;
+    let stop = 4_000_000_019i64;
+    let series = 5 + (i128::from(stop - start) * i128::from(start + stop - 1)) / 2;
+    assert_eq!(
+        vm.call(run, &[Value::Integer(stop), Value::Integer(start)])
+            .unwrap(),
+        Value::Integer((series % 65521) as i64)
+    );
+}
+
+#[test]
+fn optimized_vector_update_resumes_at_the_first_unhandled_item() {
+    let mut vm = Engine::new();
+    vm.eval(
+        "(define counts (make-vector 4 3))
+             (define (run n items)
+                (let ((v counts))
+                  (let fill ((data items))
+                    (unless (null? data)
+                      (let ((k (modulo (car data) n)))
+                        (vector-set! v k (+ 2 (vector-ref v k)))
+                        (fill (cdr data)))))
+                  (vector-ref v 0)))",
+    )
+    .unwrap();
+    let run = vm.procedure("run").unwrap();
+    assert!(vm.call_i32_list(run, 7, &[0, 1, 5]).is_err());
+    assert_eq!(vm.eval("(vector-ref counts 0)").unwrap(), Value::Integer(5));
+    assert_eq!(vm.eval("(vector-ref counts 1)").unwrap(), Value::Integer(5));
+}
+
+#[test]
+fn loops_with_shadowed_primitives_preserve_scheme_bindings() {
+    assert_eq!(
+        evaluate(
+            "(let ((+ -))
+                     (let go ((i 5) (sum 0))
+                       (if (= i 0) sum (go (+ i 1) (modulo (+ (* sum 3) i) 11)))))"
+        ),
+        Value::Integer(3)
+    );
+}
+
+#[test]
+fn malformed_input_and_unbounded_execution_report_errors() {
+    let mut vm = Engine::new();
+    assert!(vm.eval("(define (run").is_err());
+    assert!(vm.eval("(vector-ref (vector 1 2) -1)").is_err());
+    vm.set_instruction_limit(Some(200));
+    assert!(
+        vm.eval("(let loop () (loop))")
+            .unwrap_err()
+            .to_string()
+            .contains("instruction limit")
+    );
+    assert_eq!(vm.eval("(+ 1 2)").unwrap(), Value::Integer(3));
+}
+
+#[test]
+fn macro_expansions_preserve_use_site_and_definition_site_bindings() {
+    let mut vm = Engine::new();
+    vm.eval(
+        "(define-syntax swap!
+               (syntax-rules ()
+                 ((_ a b) (let ((temporary a)) (set! a b) (set! b temporary)))))
+             (define-syntax add (syntax-rules () ((_ x ...) (+ x ...))))
+             (define-syntax rows
+               (syntax-rules () ((_ (x ...) ...) (list (list x ...) ...))))",
+    )
+    .unwrap();
+    let result = vm
+        .eval(
+            "(let ((temporary 8) (b 6) (+ -) (list vector))
+                            (swap! temporary b)
+                            (rows ((add temporary b) 42) () (temporary b)))",
+        )
+        .unwrap();
+    assert_eq!(vm.write(result).unwrap(), "((14 42) () (6 8))");
+}
+
+#[test]
+fn quasiquote_splices_lists_and_vectors_and_case_passes_its_key() {
+    let mut vm = Engine::new();
+    let value = vm
+        .eval(
+            "(let ((x '(1 2)))
+                          (case 'answer
+                            ((no) #f)
+                            ((answer) => (lambda (key)
+                              `(,key #(0 ,@x 3) (a . ,(car x)))))))",
+        )
+        .unwrap();
+    assert_eq!(vm.write(value).unwrap(), "(answer #(0 1 2 3) (a . 1))");
+}
+
+#[test]
+fn calls_with_values_invoke_the_consumer_with_the_produced_arity() {
+    assert_eq!(
+        evaluate(
+            "(call-with-values
+                     (lambda () (call/cc (lambda (k) (k 3 4 5))))
+                     (lambda (first . rest) (+ first (apply + rest))))"
+        ),
+        Value::Integer(12)
+    );
+    assert_eq!(
+        evaluate("(call-with-values (lambda () (values)) +)"),
+        Value::Integer(0)
+    );
+}
+
+#[test]
+fn integer_entry_preserves_arity_arithmetic_and_heap_ownership() {
+    let mut vm = Engine::new();
+    vm.eval("(define (run n items) (- 42 n))").unwrap();
+    let run = vm.procedure("run").unwrap();
+    assert_eq!(vm.call_i32_list(run, -2, &[]).unwrap(), 44);
+    assert_eq!(vm.call_i32_list(run, 3, &[1, 2]).unwrap(), 39);
+    assert!(vm.call(run, &[Value::Integer(3)]).is_err());
+    assert!(Engine::new().call_i32_list(run, 3, &[]).is_err());
+    vm.set_instruction_limit(Some(1));
+    assert!(vm.call_i32_list(run, 3, &[]).is_err());
+}
+
+#[test]
+fn optimized_host_fold_preserves_calls_and_observes_rebinding() {
+    use std::cell::RefCell;
+    thread_local! {
+        static TRACE: RefCell<Vec<(i32, i32)>> = const { RefCell::new(Vec::new()) };
+    }
+    fn host(a: i32, b: i32) -> i32 {
+        TRACE.with_borrow_mut(|trace| trace.push((a, b)));
+        a + b
+    }
+    let mut vm = Engine::new();
+    vm.register_i32("host", host);
+    vm.eval(
+        "(define (run stop unused)
+               (let sum ((i -1) (result 2))
+                 (if (= i stop) result
+                   (sum (+ i 1) (+ result (host 6 i))))))",
+    )
+    .unwrap();
+    let run = vm.procedure("run").unwrap();
+    assert_eq!(vm.call_i32_list(run, 3, &[]).unwrap(), 28);
+    TRACE.with_borrow(|trace| assert_eq!(*trace, [(6, -1), (6, 0), (6, 1), (6, 2)]));
+    vm.eval("(define (host a b) (- a b))").unwrap();
+    assert_eq!(vm.call_i32_list(run, 3, &[]).unwrap(), 24);
+}
+
+#[test]
+fn multiple_value_bindings_accept_rest_arguments_and_respect_scope() {
+    assert_eq!(
+        evaluate(
+            "(define-values (x y) (values 2 3))
+                   (let-values (((x y . rest) (values 5 6 7))
+                                ((z) (values (+ x y))))
+                     (let*-values (((x) (values (+ x y))) ((w) (values (+ z x))))
+                       (+ w (car rest))))"
+        ),
+        Value::Integer(23)
+    );
+}
+
+#[test]
+fn an_embedded_callback_can_capture_host_state() {
+    let mut vm = Engine::new();
+    let prefix = String::from("five");
+    vm.register("match-length", move |args| {
+        let [arg] = args else {
+            return Err(scheme::Error::new("expected one argument"));
+        };
+        Ok(Value::Boolean(arg.as_integer()? == prefix.len() as i64))
+    });
+    assert_eq!(vm.eval("(match-length 4)").unwrap(), Value::Boolean(true));
+}

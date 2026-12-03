@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 1 || ! $1 =~ ^[0-9]+$ ]]; then
+    printf 'Usage: %s LOGICAL_CPU\n' "$0" >&2
+    exit 2
+fi
+cpu=$1
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+if [[ -v SCRIPT_BENCH_ROOT ]]; then
+    suite=$(realpath -- "$SCRIPT_BENCH_ROOT")
+else
+    trunk=$(git -C "$project" worktree list --porcelain | sed -n '1s/^worktree //p')
+    suite=$(realpath -- "$trunk/../script-bench")
+fi
+export SCRIPT_BENCH_ROOT="$suite"
+suite_target=${CARGO_TARGET_DIR:-$suite/target}
+own_target=${CARGO_TARGET_DIR:-$project/target/bench}
+
+"$project/bench/run" --help >/dev/null
+engines=(chez luajit starlark guile lua wren quickjs rhai scheme)
+for engine in "${engines[@]}" stak; do
+    "$suite/script-bench" "$engine" --help >/dev/null
+done
+
+binaries=("$own_target/release/script-bench-rust-scheme")
+for engine in "${engines[@]}"; do
+    binaries+=("$suite_target/release/script-bench-$engine")
+done
+
+for offset in 0 3 6; do
+    for ((position = 0; position < ${#binaries[@]}; position++)); do
+        index=$(((position + offset) % ${#binaries[@]}))
+        taskset -c "$cpu" "${binaries[index]}" bench --samples 50 --warmup-batches 16 --json
+    done
+done
+taskset -c "$cpu" "$suite_target/release/script-bench-stak" \
+    bench --samples 5 --warmup-batches 16 --json
