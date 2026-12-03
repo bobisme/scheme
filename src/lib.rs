@@ -4,9 +4,9 @@
 
 mod compiler;
 mod macros;
+pub mod native;
 mod primitives;
 mod reader;
-mod specialize;
 mod vm;
 
 pub use vm::{Engine, Procedure, Value};

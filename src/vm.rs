@@ -7,7 +7,6 @@ use crate::{
     Error, Result, compiler,
     primitives::{self, Primitive},
     reader,
-    specialize::Kernel,
 };
 
 pub(crate) type Reg = u16;
@@ -51,73 +50,20 @@ impl Value {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Procedure(Value, Option<IntegerLeaf>);
+pub struct Procedure(Value);
 
-#[derive(Clone, Copy, Debug)]
-struct IntegerLeaf {
-    primitive: Primitive,
-    literal: i64,
-    literal_first: bool,
-}
-
-impl IntegerLeaf {
-    fn recognize(function: &Function) -> Option<Self> {
-        if function.arity != 2 || function.rest || !function.captures.is_empty() {
-            return None;
-        }
-        let [
-            left,
-            right,
-            Op::Binary(out, primitive, a, b),
-            Op::Return(result),
-        ] = function.code.as_slice()
-        else {
-            return None;
-        };
-        if out != result || !matches!(primitive, Primitive::Add | Primitive::Sub | Primitive::Mul) {
-            return None;
-        }
-        let (literal, literal_first) = match (*left, *right) {
-            (Op::Copy(input, 0), Op::Constant(constant, Value::Integer(literal)))
-                if input == *a && constant == *b && input != constant && input >= 2 =>
-            {
-                (literal, false)
-            }
-            (Op::Constant(constant, Value::Integer(literal)), Op::Copy(input, 0))
-                if input == *b && constant == *a && input != constant && constant >= 2 =>
-            {
-                (literal, true)
-            }
-            _ => return None,
-        };
-        Some(Self {
-            primitive: *primitive,
-            literal,
-            literal_first,
-        })
-    }
-
-    #[inline]
-    fn call(self, n: i64) -> Result<i64> {
-        let (a, b) = if self.literal_first {
-            (self.literal, n)
-        } else {
-            (n, self.literal)
-        };
-        let result = match self.primitive {
-            Primitive::Add => a.checked_add(b),
-            Primitive::Sub => a.checked_sub(b),
-            Primitive::Mul => a.checked_mul(b),
-            _ => unreachable!(),
-        };
-        result.ok_or_else(|| Error::new("integer overflow"))
-    }
+#[derive(Clone, Copy)]
+pub(crate) enum Operand {
+    Register(Reg),
+    Binding(Reg),
+    Integer(i32),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Op {
     Constant(Reg, Value),
     Copy(Reg, Reg),
+    Move(Reg, Reg),
     Assign(Reg, Reg),
     Global(Reg, Index),
     SetGlobal(Index, Reg),
@@ -127,12 +73,13 @@ pub(crate) enum Op {
     JumpTrue(Reg, usize),
     Prim(Reg, Primitive, Reg, Reg),
     Unpack(Reg, Reg, Reg, bool),
-    Unary(Reg, Primitive, Reg),
-    Binary(Reg, Primitive, Reg, Reg),
+    Unary(Reg, Primitive, Operand),
+    Binary(Reg, Primitive, Operand, Operand),
+    Numeric(Reg, Primitive, Operand, Operand),
+    VectorSet(Reg, Operand, Operand, Operand),
     Call(Reg, Reg, Reg, Reg),
     Tail(Reg, Reg, Reg),
     TailValues(Reg, Reg),
-    Kernel(Reg, Index, usize),
     Return(Reg),
 }
 
@@ -141,9 +88,9 @@ pub(crate) struct Function {
     pub(crate) slots: Reg,
     pub(crate) arity: Reg,
     pub(crate) rest: bool,
-    pub(crate) captures: Vec<(Reg, Reg)>,
-    pub(crate) kernels: Vec<Kernel>,
+    pub(crate) captures: Vec<(Reg, Reg, bool)>,
     pub(crate) locals: Vec<Reg>,
+    pub(crate) continuation_cells: Vec<Reg>,
 }
 
 pub(crate) enum Object {
@@ -163,6 +110,7 @@ pub(crate) enum Object {
 #[derive(Clone, Copy)]
 struct Frame {
     function: Index,
+    closure: Option<ObjectRef>,
     ip: usize,
     base: usize,
     return_to: Reg,
@@ -307,7 +255,7 @@ impl Engine {
         let datums = reader::read(source)?;
         let function = compiler::compile(self, &datums)?;
         let slots = self.initialize(function, &[], 0)?;
-        self.run(function, slots)
+        self.run(function, slots, None)
     }
 
     /// Install a host function accepting Scheme values.
@@ -337,15 +285,12 @@ impl Engine {
                 .ok_or_else(|| Error::new(format!("unbound procedure: {name}")))?,
         };
         match value {
-            Value::Primitive(_) => Ok(Procedure(value, None)),
+            Value::Primitive(_) => Ok(Procedure(value)),
             Value::Object(_) => match self.object(value)? {
-                Object::Closure(function, _) => Ok(Procedure(
-                    value,
-                    IntegerLeaf::recognize(&self.functions[*function as usize]),
-                )),
-                Object::Host(_) | Object::HostI32(_) | Object::Continuation(_) => {
-                    Ok(Procedure(value, None))
-                }
+                Object::Closure(..)
+                | Object::Host(_)
+                | Object::HostI32(_)
+                | Object::Continuation(_) => Ok(Procedure(value)),
                 _ => Err(Error::new("expected a procedure")),
             },
             _ => Err(Error::new("expected a procedure")),
@@ -366,7 +311,7 @@ impl Engine {
             Callee::Scheme(function, object) => {
                 let start = self.initialize(function, inputs, 0)?;
                 self.copy_captures(function, object, 0);
-                self.run(function, start)
+                self.run(function, start, Some(object))
             }
             Callee::Primitive(Primitive::CallCc) => {
                 let [target] = inputs else {
@@ -380,19 +325,19 @@ impl Engine {
                         arity: 2,
                         rest: false,
                         captures: Vec::new(),
-                        kernels: Vec::new(),
                         locals: Vec::new(),
+                        continuation_cells: Vec::new(),
                     });
                     id
                 });
                 let args = [Value::Primitive(Primitive::CallCc), *target];
                 let slots = self.initialize(function, &args, 0)?;
-                self.run(function, slots)
+                self.run(function, slots, None)
             }
             Callee::Primitive(Primitive::CallWithValues) => {
                 let function = self.call_values_function();
                 let slots = self.initialize(function, inputs, 0)?;
-                self.run(function, slots)
+                self.run(function, slots, None)
             }
             Callee::Primitive(p) => primitives::apply(self, p, inputs),
             Callee::Continuation(object) => {
@@ -429,8 +374,8 @@ impl Engine {
                 arity: 2,
                 rest: false,
                 captures: Vec::new(),
-                kernels: Vec::new(),
                 locals: Vec::new(),
+                continuation_cells: Vec::new(),
             });
             id
         })
@@ -438,13 +383,6 @@ impl Engine {
 
     /// Build transient inputs and call a procedure returning an exact integer.
     pub fn call_i32_list(&mut self, procedure: Procedure, n: i32, items: &[i32]) -> Result<i64> {
-        if items.is_empty()
-            && self.instruction_limit.is_none()
-            && let Some(leaf) = procedure.1
-        {
-            self.object_index(procedure.0)?;
-            return leaf.call(i64::from(n));
-        }
         self.call_with_temporary_heap(|vm| {
             let list = vm.packed_list(items);
             vm.call(procedure, &[Value::Integer(i64::from(n)), list])?
@@ -524,27 +462,17 @@ impl Engine {
     }
 
     pub(crate) fn pair(&self, value: Value) -> Result<(Value, Value)> {
-        if let Some(index) = self.packed_offset(value) {
-            if let Some(&pair) = self.packed_overrides.get(&index) {
-                return Ok(pair);
-            }
-            let next = index as usize + 1;
-            let (Some(&item), Some(&tail)) =
-                (self.packed.get(index as usize), self.packed.get(next))
-            else {
-                return Err(Error::new("invalid pair"));
-            };
-            if item == PACKED_END {
-                return Err(Error::new("invalid pair"));
-            }
-            return Ok((
-                Value::Integer(item),
-                if tail == PACKED_END {
-                    Value::Nil
-                } else {
-                    self.packed_reference(index + 1)
-                },
-            ));
+        if let Value::Object(reference) = value
+            && reference.index & PACKED_PAIR != 0
+        {
+            return packed_pair(
+                self.owner,
+                self.packed_generation,
+                &self.packed,
+                &self.packed_overrides,
+                reference,
+            )
+            .ok_or_else(|| Error::new("invalid pair"));
         }
         match self.object(value)? {
             Object::Pair(a, d, _) => Ok((*a, *d)),
@@ -576,33 +504,6 @@ impl Engine {
             }
         }
         Ok(Value::Unspecified)
-    }
-
-    pub(crate) fn packed_vector_parts(
-        &mut self,
-        list: Value,
-        vector: Value,
-    ) -> Option<(Index, &[i64], &mut [Value])> {
-        if !self.packed_overrides.is_empty() {
-            return None;
-        }
-        let offset = self.packed_offset(list)?;
-        let index = self.object_index(vector).ok()? as usize;
-        let Object::Vector(values, true) = self.objects.get_mut(index)? else {
-            return None;
-        };
-        if self.temporary.is_some_and(|(start, _)| index < start) {
-            self.heap_escaped = true;
-        }
-        Some((offset, self.packed.get(offset as usize..)?, values))
-    }
-
-    pub(crate) fn packed_tail(&self, offset: Index) -> Value {
-        if self.packed[offset as usize] == PACKED_END {
-            Value::Nil
-        } else {
-            self.packed_reference(offset)
-        }
     }
 
     /// Format a Scheme value using readable datum syntax where available.
@@ -797,12 +698,7 @@ impl Engine {
     }
 
     fn deref(&self, value: Value) -> Value {
-        if matches!(value, Value::Object(_))
-            && let Ok(Object::Cell(inner)) = self.object(value)
-        {
-            return *inner;
-        }
-        value
+        read_cell(self.owner, &self.objects, &self.generations, value)
     }
 
     fn expand_apply(&self, args: &[Value]) -> Result<(Value, Vec<Value>)> {
@@ -815,25 +711,6 @@ impl Engine {
         let mut inputs = direct.to_vec();
         inputs.extend(primitives::list_parts(self, list)?);
         Ok((target, inputs))
-    }
-
-    pub(crate) fn read_register(&self, index: usize) -> Value {
-        self.deref(self.registers[index])
-    }
-
-    pub(crate) fn replace_register(&mut self, index: usize, value: Value) {
-        self.registers[index] = value;
-    }
-
-    pub(crate) fn has_instruction_limit(&self) -> bool {
-        self.instruction_limit.is_some()
-    }
-
-    pub(crate) fn host_i32(&self, index: Index) -> Option<fn(i32, i32) -> i32> {
-        match self.object(self.global(index).ok()?).ok()? {
-            Object::HostI32(host) => Some(*host),
-            _ => None,
-        }
     }
 
     fn capture(&mut self, index: usize) -> Value {
@@ -850,8 +727,8 @@ impl Engine {
         for index in 0..=self.frames.len() {
             let active = self.frames.get(index).copied().unwrap_or(frame);
             let function = active.function as usize;
-            for index in 0..self.functions[function].locals.len() {
-                let local = self.functions[function].locals[index];
+            for index in 0..self.functions[function].continuation_cells.len() {
+                let local = self.functions[function].continuation_cells[index];
                 self.capture(active.base + usize::from(local));
             }
         }
@@ -917,7 +794,7 @@ impl Engine {
         let Object::Closure(_, captures) = &self.objects[object as usize] else {
             unreachable!()
         };
-        for (&(target, _), value) in self.functions[function as usize]
+        for (&(target, _, _), value) in self.functions[function as usize]
             .captures
             .iter()
             .zip(captures)
@@ -926,10 +803,28 @@ impl Engine {
         }
     }
 
-    fn run(&mut self, function: Index, slots: usize) -> Result<Value> {
+    fn closure_reference(&self, index: Index) -> ObjectRef {
+        ObjectRef {
+            owner: self.owner,
+            index,
+            generation: self.generations[index as usize],
+        }
+    }
+
+    #[inline]
+    fn operand(&self, base: usize, operand: Operand) -> Value {
+        match operand {
+            Operand::Register(reg) => self.registers[base + usize::from(reg)],
+            Operand::Binding(reg) => self.deref(self.registers[base + usize::from(reg)]),
+            Operand::Integer(value) => Value::Integer(i64::from(value)),
+        }
+    }
+
+    fn run(&mut self, function: Index, slots: usize, closure: Option<Index>) -> Result<Value> {
         self.frames.clear();
         let frame = Frame {
             function,
+            closure: closure.map(|index| self.closure_reference(index)),
             ip: 0,
             base: 0,
             return_to: 0,
@@ -940,10 +835,198 @@ impl Engine {
         result
     }
 
+    fn run_registers(&mut self, frame: &mut Frame, remaining: &mut u64) -> Option<Value> {
+        let function = &self.functions[frame.function as usize];
+        let registers = &mut self.registers[frame.base..frame.base + usize::from(function.slots)];
+        let mut ip = frame.ip;
+        let mut fuel = *remaining;
+        while fuel != 0 {
+            let read = |operand| match operand {
+                Operand::Register(reg) => registers[usize::from(reg)],
+                Operand::Binding(reg) => read_cell(
+                    self.owner,
+                    &self.objects,
+                    &self.generations,
+                    registers[usize::from(reg)],
+                ),
+                Operand::Integer(value) => Value::Integer(i64::from(value)),
+            };
+            let mut next = ip + 1;
+            match &function.code[ip] {
+                &Op::Constant(out, value) => registers[usize::from(out)] = value,
+                &Op::Move(out, input) => {
+                    registers[usize::from(out)] = registers[usize::from(input)]
+                }
+                &Op::Copy(out, input) => {
+                    registers[usize::from(out)] = read(Operand::Binding(input))
+                }
+                &Op::Global(out, global) => {
+                    let Some(value) = self.global_values[global as usize] else {
+                        break;
+                    };
+                    registers[usize::from(out)] = value;
+                }
+                &Op::Jump(target) => next = target,
+                &Op::JumpFalse(test, target) if !registers[usize::from(test)].truthy() => {
+                    next = target
+                }
+                &Op::JumpTrue(test, target) if registers[usize::from(test)].truthy() => {
+                    next = target
+                }
+                Op::JumpFalse(..) | Op::JumpTrue(..) => {}
+                &Op::Numeric(out, op, a, b) => {
+                    let (Value::Integer(a), Value::Integer(b)) = (read(a), read(b)) else {
+                        break;
+                    };
+                    let Some(value) = primitives::exact_binary(op, a, b) else {
+                        break;
+                    };
+                    registers[usize::from(out)] = value;
+                }
+                &Op::Tail(callee, first, count)
+                    if let Value::Object(reference) = registers[usize::from(callee)]
+                        && frame.closure == Some(reference)
+                        && !function.rest
+                        && function.arity == count =>
+                {
+                    let first = usize::from(first);
+                    registers.copy_within(first..first + usize::from(count), 0);
+                    // Captures belong to the closure. Bindings created by this invocation do not.
+                    for &slot in &function.locals {
+                        if slot >= count {
+                            registers[usize::from(slot)] = Value::Unspecified;
+                        }
+                    }
+                    next = 0;
+                }
+                &Op::Unary(out, Primitive::Null, input) => {
+                    registers[usize::from(out)] = Value::Boolean(read(input) == Value::Nil);
+                }
+                &Op::Unary(out, Primitive::Zero, input) => {
+                    let Value::Integer(n) = read(input) else {
+                        break;
+                    };
+                    registers[usize::from(out)] = Value::Boolean(n == 0);
+                }
+                &Op::Unary(
+                    out,
+                    op @ (Primitive::Car | Primitive::Cdr | Primitive::Pair),
+                    input,
+                ) => {
+                    let pair =
+                        match read(input) {
+                            Value::Object(reference) if reference.index & PACKED_PAIR != 0 => {
+                                packed_pair(
+                                    self.owner,
+                                    self.packed_generation,
+                                    &self.packed,
+                                    &self.packed_overrides,
+                                    reference,
+                                )
+                            }
+                            value => live_object(self.owner, &self.generations, value).and_then(
+                                |index| match self.objects.get(index)? {
+                                    Object::Pair(a, d, _) => Some((*a, *d)),
+                                    _ => None,
+                                },
+                            ),
+                        };
+                    registers[usize::from(out)] = if op == Primitive::Pair {
+                        Value::Boolean(pair.is_some())
+                    } else {
+                        let Some((first, rest)) = pair else { break };
+                        if op == Primitive::Car { first } else { rest }
+                    };
+                }
+                &Op::Binary(out, Primitive::VectorRef, vector, index) => {
+                    let (Some(object), Value::Integer(index)) = (
+                        live_object(self.owner, &self.generations, read(vector)),
+                        read(index),
+                    ) else {
+                        break;
+                    };
+                    let Some(Object::Vector(values, _)) = self.objects.get(object) else {
+                        break;
+                    };
+                    let Ok(index) = usize::try_from(index) else {
+                        break;
+                    };
+                    let Some(&value) = values.get(index) else {
+                        break;
+                    };
+                    registers[usize::from(out)] = value;
+                }
+                &Op::VectorSet(out, vector, index, value) => {
+                    let (Some(object), Value::Integer(index), value) = (
+                        live_object(self.owner, &self.generations, read(vector)),
+                        read(index),
+                        read(value),
+                    ) else {
+                        break;
+                    };
+                    let Some(Object::Vector(values, true)) = self.objects.get_mut(object) else {
+                        break;
+                    };
+                    let Ok(index) = usize::try_from(index) else {
+                        break;
+                    };
+                    let Some(slot) = values.get_mut(index) else {
+                        break;
+                    };
+                    if self.temporary.is_some_and(|(start, _)| object < start) {
+                        self.heap_escaped = true;
+                    }
+                    *slot = value;
+                    registers[usize::from(out)] = Value::Unspecified;
+                }
+                &Op::Call(out, callee, first, 2) => {
+                    let Some(object) = live_object(
+                        self.owner,
+                        &self.generations,
+                        registers[usize::from(callee)],
+                    ) else {
+                        break;
+                    };
+                    let Some(Object::HostI32(host)) = self.objects.get(object) else {
+                        break;
+                    };
+                    let first = usize::from(first);
+                    let (Value::Integer(a), Value::Integer(b)) =
+                        (registers[first], registers[first + 1])
+                    else {
+                        break;
+                    };
+                    let (Ok(a), Ok(b)) = (i32::try_from(a), i32::try_from(b)) else {
+                        break;
+                    };
+                    registers[usize::from(out)] = Value::Integer(i64::from(host(a, b)));
+                }
+                &Op::Return(reg) => {
+                    *remaining = fuel - 1;
+                    return Some(registers[usize::from(reg)]);
+                }
+                _ => break,
+            }
+            fuel -= 1;
+            ip = next;
+        }
+        frame.ip = ip;
+        *remaining = fuel;
+        None
+    }
+
     fn dispatch(&mut self, mut frame: Frame, mut slots: usize) -> Result<Value> {
         let mut args = Vec::new();
         let mut remaining = self.instruction_limit.unwrap_or(u64::MAX);
         loop {
+            if let Some(value) = self.run_registers(&mut frame, &mut remaining) {
+                let Some(caller) = self.unwind(frame, value) else {
+                    return Ok(value);
+                };
+                frame = caller;
+                slots = self.functions[frame.function as usize].slots as usize;
+                continue;
+            }
             if remaining == 0 {
                 return Err(Error::new("instruction limit exceeded"));
             }
@@ -953,10 +1036,15 @@ impl Engine {
             let base = frame.base;
             let at = |reg: Reg| base + reg as usize;
             match op {
-                Op::Call(..) | Op::Tail(..) | Op::TailValues(..) | Op::Return(_) => {}
-                Op::Constant(out, value) => self.registers[at(out)] = value,
-                Op::Copy(out, input) => {
-                    self.registers[at(out)] = self.deref(self.registers[at(input)])
+                Op::Call(..) | Op::TailValues(..) => {}
+                Op::Constant(..)
+                | Op::Move(..)
+                | Op::Copy(..)
+                | Op::Jump(..)
+                | Op::JumpFalse(..)
+                | Op::JumpTrue(..)
+                | Op::Return(..) => {
+                    unreachable!("handled by the register loop")
                 }
                 Op::Assign(out, input) => {
                     let value = self.registers[at(input)];
@@ -978,30 +1066,17 @@ impl Engine {
                     let count = self.functions[function as usize].captures.len();
                     let mut captures = Vec::with_capacity(count);
                     for index in 0..count {
-                        let source = self.functions[function as usize].captures[index].1;
-                        captures.push(self.capture(at(source)));
+                        let (_, source, cell) = self.functions[function as usize].captures[index];
+                        captures.push(if cell {
+                            self.capture(at(source))
+                        } else {
+                            self.registers[at(source)]
+                        });
                     }
                     self.registers[at(out)] =
                         self.allocate(Object::Closure(function, captures.into_boxed_slice()));
                 }
-                Op::Jump(ip) => frame.ip = ip,
-                Op::Kernel(out, kernel, end) => {
-                    let kernel = self.functions[frame.function as usize].kernels[kernel as usize];
-                    if let Some(value) = kernel.run(self, base)? {
-                        self.registers[at(out)] = value;
-                        frame.ip = end;
-                    }
-                }
-                Op::JumpFalse(reg, ip) => {
-                    if !self.registers[at(reg)].truthy() {
-                        frame.ip = ip;
-                    }
-                }
-                Op::JumpTrue(reg, ip) => {
-                    if self.registers[at(reg)].truthy() {
-                        frame.ip = ip;
-                    }
-                }
+                Op::Tail(..) => {}
                 Op::Prim(out, p, first, count) => {
                     args.clear();
                     args.extend_from_slice(&self.registers[at(first)..at(first) + count as usize]);
@@ -1029,14 +1104,29 @@ impl Engine {
                 }
                 Op::Unary(out, p, input) => {
                     self.registers[at(out)] =
-                        primitives::unary(self, p, self.registers[at(input)])?;
+                        primitives::unary(self, p, self.operand(base, input))?;
                 }
                 Op::Binary(out, p, left, right) => {
                     self.registers[at(out)] = primitives::binary(
                         self,
                         p,
-                        self.registers[at(left)],
-                        self.registers[at(right)],
+                        self.operand(base, left),
+                        self.operand(base, right),
+                    )?;
+                }
+                Op::Numeric(out, p, left, right) => {
+                    self.registers[at(out)] = primitives::arithmetic(
+                        p,
+                        self.operand(base, left),
+                        self.operand(base, right),
+                    )?;
+                }
+                Op::VectorSet(out, vector, index, value) => {
+                    self.registers[at(out)] = primitives::vector_set(
+                        self,
+                        self.operand(base, vector),
+                        self.operand(base, index),
+                        self.operand(base, value),
                     )?;
                 }
             }
@@ -1111,6 +1201,7 @@ impl Engine {
                             }
                             frame = Frame {
                                 function,
+                                closure: object.map(|index| self.closure_reference(index)),
                                 ip: 0,
                                 base,
                                 return_to,
@@ -1158,7 +1249,6 @@ impl Engine {
                     }
                     Some(value)
                 }
-                Op::Return(input) => Some(self.registers[at(input)]),
                 _ => continue,
             };
             if let Some(value) = result {
@@ -1192,4 +1282,57 @@ fn invoke_i32(host: fn(i32, i32) -> i32, args: &[Value]) -> Result<Value> {
         narrow(*left)?,
         narrow(*right)?,
     ))))
+}
+
+#[inline]
+fn read_cell(owner: u32, objects: &[Object], generations: &[u32], value: Value) -> Value {
+    if let Value::Object(reference) = value
+        && reference.owner == owner
+        && let Some(Object::Cell(inner)) = objects.get(reference.index as usize)
+        && generations.get(reference.index as usize) == Some(&reference.generation)
+    {
+        *inner
+    } else {
+        value
+    }
+}
+
+#[inline]
+fn live_object(owner: u32, generations: &[u32], value: Value) -> Option<usize> {
+    let Value::Object(reference) = value else {
+        return None;
+    };
+    let index = reference.index as usize;
+    (reference.owner == owner && generations.get(index) == Some(&reference.generation))
+        .then_some(index)
+}
+
+#[inline]
+fn packed_pair(
+    owner: u32,
+    generation: u32,
+    packed: &[i64],
+    overrides: &HashMap<Index, (Value, Value)>,
+    reference: ObjectRef,
+) -> Option<(Value, Value)> {
+    if reference.owner != owner || reference.generation != generation {
+        return None;
+    }
+    let index = reference.index & !PACKED_PAIR;
+    if let Some(&pair) = overrides.get(&index) {
+        return Some(pair);
+    }
+    let item = *packed.get(index as usize)?;
+    if item == PACKED_END {
+        return None;
+    }
+    let tail = if *packed.get(index as usize + 1)? == PACKED_END {
+        Value::Nil
+    } else {
+        Value::Object(ObjectRef {
+            index: reference.index + 1,
+            ..reference
+        })
+    };
+    Some((Value::Integer(item), tail))
 }

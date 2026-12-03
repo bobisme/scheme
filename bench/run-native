@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Measure already compiled code. Preparation and Rust compilation are excluded."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def main():
+    if sys.argv[1:] in (["--help"], ["-h"]):
+        print("Usage: bench/run-native published|variants bench [harness options]")
+        return
+    if len(sys.argv) < 3 or sys.argv[1] not in ("published", "variants") or sys.argv[2] != "bench":
+        raise SystemExit("Usage: bench/run-native published|variants bench [harness options]")
+    project = Path(__file__).resolve().parents[1]
+    if "SCRIPT_BENCH_ROOT" in os.environ:
+        suite = Path(os.environ["SCRIPT_BENCH_ROOT"]).resolve()
+    else:
+        listing = subprocess.check_output(["git", "-C", project, "worktree", "list", "--porcelain"],
+                                          text=True)
+        trunk = Path(listing.splitlines()[0].removeprefix("worktree "))
+        suite = trunk.parent / "script-bench"
+    sources = suite / "workloads/scheme" if sys.argv[1] == "published" else project / "bench/variants"
+    target = Path(os.environ.get("CARGO_TARGET_DIR", project / "target/native")).resolve()
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    workloads = ("dispatch", "arithmetic", "histogram", "host-calls")
+    with tempfile.TemporaryDirectory(prefix="scheme-native-") as folder:
+        temporary = Path(folder)
+        snapshot = temporary / "sources"
+        snapshot.mkdir()
+        for name in workloads:
+            shutil.copy2(sources / f"{name}.scm", snapshot / f"{name}.scm")
+        env["SCHEME_NATIVE_GENERATED"] = folder
+        env["SCHEME_NATIVE_SOURCE"] = str(snapshot)
+        start = time.monotonic()
+        subprocess.run(["cargo", "build", "--release", "--quiet", "--bin", "scheme-emit-rust",
+                        "--manifest-path", project / "Cargo.toml"], check=True, env=env)
+        for name in workloads:
+            with (temporary / f"{name}.rs").open("wb") as out:
+                subprocess.run([target / "release/scheme-emit-rust", snapshot / f"{name}.scm",
+                                "run", "host-step"], check=True, stdout=out)
+        shutil.copy2(suite / "Cargo.lock", temporary / "Cargo.lock")
+        manifest = temporary / "Cargo.toml"
+        manifest.write_text(f"""
+[package]
+name = "script-bench-rust-scheme-native"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "script-bench-rust-scheme-native"
+path = {json.dumps(str(project / 'bench/native-adapter.rs'))}
+
+[dependencies]
+anyhow = "1"
+scheme = {{ path = {json.dumps(str(project))} }}
+script-bench = {{ path = {json.dumps(str(suite))} }}
+""")
+        subprocess.run(["cargo", "build", "--release", "--quiet", "--manifest-path", manifest],
+                       check=True, env=env)
+        preparation = time.monotonic() - start
+        binary = target / "release/script-bench-rust-scheme-native"
+        subprocess.run([binary, "--verify"], check=True, env=env)
+        arguments = [arg for arg in sys.argv[2:] if arg != "--json"]
+        lines = subprocess.check_output(
+            [binary, *arguments, "--json"], text=True, env=env)
+        result = json.loads(lines)
+        result["preparation_wall_seconds"] = preparation
+        result["dataset"] = sys.argv[1]
+        result.pop("cold_isolation")
+        for program in result["benchmarks"]:
+            program["prepared_first_call"] = program.pop("cold")
+        print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

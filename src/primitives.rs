@@ -72,20 +72,51 @@ fn index(value: Value) -> Result<usize> {
 }
 
 #[inline]
+pub(crate) fn exact_binary(op: Primitive, a: i64, b: i64) -> Option<Value> {
+    let int = match op {
+        Primitive::Add => a.checked_add(b)?,
+        Primitive::Sub => a.checked_sub(b)?,
+        Primitive::Mul => a.checked_mul(b)?,
+        Primitive::NumEq => return Some(Value::Boolean(a == b)),
+        Primitive::Lt => return Some(Value::Boolean(a < b)),
+        Primitive::Le => return Some(Value::Boolean(a <= b)),
+        Primitive::Gt => return Some(Value::Boolean(a > b)),
+        Primitive::Ge => return Some(Value::Boolean(a >= b)),
+        Primitive::Mod | Primitive::FloorRem => {
+            let r = if b == -1 { 0 } else { a.checked_rem(b)? };
+            if r != 0 && (r < 0) != (b < 0) {
+                r + b
+            } else {
+                r
+            }
+        }
+        Primitive::Rem | Primitive::TruncRem => {
+            if b == -1 {
+                0
+            } else {
+                a.checked_rem(b)?
+            }
+        }
+        _ => return None,
+    };
+    Some(Value::Integer(int))
+}
+
+#[inline]
 pub(crate) fn arithmetic(p: Primitive, a: Value, b: Value) -> Result<Value> {
     use Primitive::*;
     if let (Value::Integer(a), Value::Integer(b)) = (a, b) {
+        if let Some(value) = exact_binary(p, a, b) {
+            return Ok(value);
+        }
         let value = match p {
-            Add => a.checked_add(b),
-            Sub => a.checked_sub(b),
-            Mul => a.checked_mul(b),
+            Add | Sub | Mul | Mod | FloorRem | Rem | TruncRem => None,
             Div => {
                 if trunc_rem(a, b)? != 0 {
                     return Err(Error::new("non-integer exact rationals are unsupported"));
                 }
                 a.checked_div(b)
             }
-            Mod | FloorRem => return Ok(Value::Integer(floor_rem(a, b)?)),
             FloorQuot => {
                 return a
                     .checked_div(b)
@@ -100,13 +131,7 @@ pub(crate) fn arithmetic(p: Primitive, a: Value, b: Value) -> Result<Value> {
                     .map(Value::Integer)
                     .ok_or_else(overflow);
             }
-            Rem | TruncRem => return Ok(Value::Integer(trunc_rem(a, b)?)),
             Quot | TruncQuot => a.checked_div(b),
-            NumEq => return Ok(Value::Boolean(a == b)),
-            Lt => return Ok(Value::Boolean(a < b)),
-            Le => return Ok(Value::Boolean(a <= b)),
-            Gt => return Ok(Value::Boolean(a > b)),
-            Ge => return Ok(Value::Boolean(a >= b)),
             Min => Some(a.min(b)),
             Max => Some(a.max(b)),
             _ => return Err(numeric()),

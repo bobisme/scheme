@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Run the unmodified script-bench harness on shared Scheme alternatives."""
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cpu", type=int, help="logical CPU to pin")
+    parser.add_argument("--samples", type=int, default=25)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--warmup-batches", type=int, default=16)
+    parser.add_argument("--engines", nargs="+", choices=("chez", "guile", "steel", "stak"),
+                        default=("chez", "guile", "steel"))
+    options = parser.parse_args()
+    if options.cpu < 0 or options.samples < 1 or options.rounds < 1 or options.warmup_batches < 0:
+        parser.error("CPU and warmup batches must be nonnegative, and samples and rounds positive")
+    if len(set(options.engines)) != len(options.engines):
+        parser.error("each engine may be selected once")
+
+    project = Path(__file__).resolve().parents[1]
+    if "SCRIPT_BENCH_ROOT" in os.environ:
+        suite = Path(os.environ["SCRIPT_BENCH_ROOT"]).resolve()
+    else:
+        listing = subprocess.check_output(["git", "-C", project, "worktree", "list", "--porcelain"],
+                                          text=True)
+        trunk = Path(listing.splitlines()[0].removeprefix("worktree "))
+        suite = trunk.parent / "script-bench"
+
+    with tempfile.TemporaryDirectory(prefix="scheme-bench-variants-") as folder:
+        snapshot = Path(folder)
+        for name in ("Cargo.toml", "Cargo.lock", "script-bench"):
+            shutil.copy2(suite / name, snapshot / name)
+        for name in ("src", "engines", "workloads"):
+            shutil.copytree(suite / name, snapshot / name)
+        for source in (project / "bench/variants").glob("*.scm"):
+            shutil.copy2(source, snapshot / "workloads/scheme" / source.name)
+
+        target = Path(os.environ.get("CARGO_TARGET_DIR", project / "target/variants")).resolve()
+        env = dict(os.environ, SCRIPT_BENCH_ROOT=str(snapshot), CARGO_TARGET_DIR=str(target))
+        chez = suite / "target/chez"
+        if (chez / "libkernel.a").is_file():
+            env.setdefault("CHEZ_SCHEME_DIR", str(chez))
+        adapters = [target / "release/script-bench-rust-scheme"]
+        subprocess.run([project / "bench/run", "--help"], env=env, check=True,
+                       stdout=subprocess.DEVNULL)
+        for engine in options.engines:
+            subprocess.run([snapshot / "script-bench", engine, "--help"], env=env, check=True,
+                           stdout=subprocess.DEVNULL)
+            name = "scheme" if engine == "steel" else engine
+            adapters.append(target / "release" / f"script-bench-{name}")
+
+        for round_index in range(options.rounds):
+            offset = round_index % len(adapters)
+            for binary in adapters[offset:] + adapters[:offset]:
+                subprocess.run(
+                    ["taskset", "-c", str(options.cpu), binary, "bench",
+                     "--samples", str(options.samples), "--warmup-batches",
+                     str(options.warmup_batches), "--json"], check=True, env=env)
+
+
+if __name__ == "__main__":
+    main()

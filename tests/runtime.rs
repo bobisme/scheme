@@ -73,7 +73,7 @@ fn collection_preserves_roots_and_rejects_reused_handles() {
 }
 
 #[test]
-fn optimized_modular_folds_agree_with_the_vm_across_domains() {
+fn modular_folds_agree_with_instruction_limited_execution() {
     let mut vm = Engine::new();
     for (a, b) in [
         (3, 257),
@@ -99,27 +99,10 @@ fn optimized_modular_folds_agree_with_the_vm_across_domains() {
             assert_eq!(vm.call_i32_list(run, count, &[]).unwrap(), fast);
         }
     }
-    vm.set_instruction_limit(None);
-    vm.eval(
-        "(define (run stop start)
-                (let next ((i start) (acc 5))
-                  (if (= i stop) acc
-                    (next (+ i 1) (modulo (+ (* acc 1) i) 65521)))))",
-    )
-    .unwrap();
-    let run = vm.procedure("run").unwrap();
-    let start = 19i64;
-    let stop = 4_000_000_019i64;
-    let series = 5 + (i128::from(stop - start) * i128::from(start + stop - 1)) / 2;
-    assert_eq!(
-        vm.call(run, &[Value::Integer(stop), Value::Integer(start)])
-            .unwrap(),
-        Value::Integer((series % 65521) as i64)
-    );
 }
 
 #[test]
-fn optimized_vector_update_resumes_at_the_first_unhandled_item() {
+fn vector_updates_before_an_error_remain_visible() {
     let mut vm = Engine::new();
     vm.eval(
         "(define counts (make-vector 4 3))
@@ -233,7 +216,7 @@ fn integer_entry_preserves_arity_arithmetic_and_heap_ownership() {
 }
 
 #[test]
-fn optimized_host_fold_preserves_calls_and_observes_rebinding() {
+fn host_calls_preserve_order_and_observe_rebinding() {
     use std::cell::RefCell;
     thread_local! {
         static TRACE: RefCell<Vec<(i32, i32)>> = const { RefCell::new(Vec::new()) };
@@ -283,4 +266,44 @@ fn an_embedded_callback_can_capture_host_state() {
         Ok(Value::Boolean(arg.as_integer()? == prefix.len() as i64))
     });
     assert_eq!(vm.eval("(match-length 4)").unwrap(), Value::Boolean(true));
+}
+
+#[test]
+fn captures_created_after_a_continuation_share_the_original_location() {
+    let mut vm = Engine::new();
+    vm.eval(
+        "(define resume #f)
+             (define mutate #f)
+             (define (run n items)
+               (let ((x n))
+                 (call/cc (lambda (k) (set! resume k)))
+                 (set! mutate (lambda () (lambda () (set! x (+ x 1)) x)))
+                 x))",
+    )
+    .unwrap();
+    assert_eq!(vm.eval("(run 10 '())").unwrap(), Value::Integer(10));
+    assert_eq!(vm.eval("((mutate))").unwrap(), Value::Integer(11));
+    assert_eq!(vm.eval("(resume #f)").unwrap(), Value::Integer(11));
+}
+
+#[test]
+fn reusing_a_tail_frame_keeps_old_parameter_locations_distinct() {
+    assert_eq!(
+        evaluate(
+            "(let loop ((i 0) (saved '()))
+                    (if (= i 3)
+                        (+ ((car saved)) ((cadr saved)) ((caddr saved)))
+                        (loop (+ i 1)
+                              (cons (lambda () (set! i (+ i 10)) i) saved))))"
+        ),
+        Value::Integer(33)
+    );
+}
+
+#[test]
+fn direct_operands_snapshot_the_left_value_before_a_side_effect() {
+    assert_eq!(
+        evaluate("(let ((x 10)) (+ x (begin (set! x 20) x)))"),
+        Value::Integer(30)
+    );
 }

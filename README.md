@@ -49,50 +49,97 @@ the engine. An optional bytecode instruction limit bounds VM dispatches per
 entry, leaving the work inside individual primitives and host calls outside
 that limit.
 
-## Benchmarks
+## Compiling to Rust
 
-The adapter builds against the adjacent `script-bench` crate and uses its
-Scheme sources, host functions, checksums, and timing harness directly.
-`SCRIPT_BENCH_ROOT` can point to a different checkout. The adapter has its own
-build output under this repository's `target/bench` directory.
+For scripts known at build time, the native emitter produces a Rust module
+that links against the same crate. Each source operation is emitted as
+ordinary safe Rust. Self tail calls and named lets lower to Rust loops.
 
 ```sh
-taskset -c 8 ./bench/run bench --samples 50 --warmup-batches 16
-./bench/compare 8 > comparison.jsonl
+cargo run --release --bin scheme-emit-rust -- program.scm run host-step > program.rs
+```
+
+Include the generated file in a Rust module and call its `run` function
+with `scheme::native::Value` arguments and the host functions in the
+order supplied to the emitter. A build script can call
+`scheme::native::emit_rust` and write the module into `OUT_DIR`.
+
+The native subset supports first-order, fixed-arity procedures, integer and
+boolean operations, immutable integer list arguments, per-call mutable
+vectors, and typed host callbacks. It rejects unsupported forms and mutual
+recursion during emission. Vectors live within the invocation. Use the
+bytecode engine for runtime-loaded source and features such as closures or
+continuations.
+
+## Benchmarks
+
+The adapter builds against the adjacent `script-bench` crate. Both backends
+use its workload inputs, host callbacks, checksums, and timing harness.
+`SCRIPT_BENCH_ROOT` can point to another checkout.
+
+```sh
+./bench/compare 8
+./bench/compare-variants 8
+taskset -c 8 ./bench/run-native published bench --samples 25 --warmup-batches 16
+taskset -c 8 ./bench/run-native variants bench --samples 25 --warmup-batches 16
 ./bench/run score transfer-ledger ../script-bench/workloads/scheme/transfer-ledger.scm
 ```
 
-The compiler recognizes a small set of loop shapes with guarded fast paths
-for exact integer reductions, typed host calls, and indexed vector updates.
-The normal VM handles other cases and runs with instruction accounting when a
-limit is configured. Rust input slices are copied into a packed mutable Scheme
-list, with per-pair overrides for `set-car!` and `set-cdr!`. Pure affine
-modular recurrences compose powers of the loop transform in logarithmic time
-after proving that the original exact-integer operations cannot overflow.
+The [portable variants](bench/variants) change the code structure while preserving
+the inputs and expected outputs of the published suite. Every Scheme adapter
+gets the same variant source through a temporary copy of the harness. The other
+languages use their published sources.
 
-### December 3, 2026 results
+The published cold measurement includes runtime creation, source loading and
+the first checked call. Native preparation includes source-to-Rust emission
+and the Rust build, and is reported separately in seconds. Its first call
+runs prepared code and has its own JSON field. Warm figures include conversion
+of the input data and the checked call. Both Rust adapters copy integer list
+inputs into their runtime representations on each call.
 
-The runtime led 8 of 8 median comparisons and 8 of 8 p95 comparisons
-against the ten existing adapters. Release builds ran with Rust 1.100.0 on
-logical CPU 8 of an AMD Ryzen Threadripper 9970X. The table takes the median
-of each statistic from three 50-sample runs with 16 warmup batches. The nine
-other non-Stak adapters ran in rotated order. The final Rust binary was
-measured after those rounds. Stak ran separately with five samples because
-its cold path compiles each source file. The best peer for each statistic is
-selected independently.
+The [archived comparison](bench/results-2026-12-03.jsonl) measured an earlier
+interpreter with workload-shaped compiler shortcuts at commit `ac61cf0`.
+The current bytecode compiler uses direct register operands, shared exact
+arithmetic, capture analysis, same-closure tail dispatch, and a register loop
+for common instructions.
 
-| Workload | Cold median / p95 | Best other cold median / p95 | Warm median / p95 | Best other warm median / p95 |
+### December 3, 2026 comparison
+
+Release binaries ran on logical CPU 8 of an AMD Ryzen Threadripper 9970X
+using Rust 1.100.0. The tables show medians of three rotated rounds with 25
+samples and 16 warmup batches per round. Stak ran once with five samples.
+Prepared Rust ran in the published rotation and after the portable peer rounds.
+Preparing all four programs took 6.51 s for the published suite and
+1.82 s for the variants with cached dependencies. Preparation is
+reported separately from the timings below.
+
+**Published workloads.** Compared against all ten existing adapters.
+
+| Workload | Bytecode warm | Prepared Rust warm | Fastest peer warm | Prepared speedup |
 | --- | ---: | ---: | ---: | ---: |
-| dispatch | 972.0 ns / 1.31 µs | 7.81 / 10.51 µs (Starlark) | 4.3 ns / 6.6 ns | 58.6 ns / 63.9 ns (Starlark) |
-| arithmetic | 4.43 / 5.65 µs | 164.74 / 184.64 µs (LuaJIT) | 207.9 ns / 271.6 ns | 107.02 / 109.27 µs (Chez) |
-| histogram | 25.27 / 32.49 µs | 75.04 / 141.29 µs (LuaJIT) | 12.05 / 14.48 µs | 56.78 / 63.48 µs (Chez / LuaJIT) |
-| host-calls | 11.87 / 14.60 µs | 167.19 / 200.59 µs (Starlark) | 8.31 / 9.94 µs | 28.16 / 52.22 µs (Chez) |
+| dispatch | 39.5 ns | 3.9 ns | 32.6 ns (Starlark) | 8.38× |
+| arithmetic | 429.51 µs | 70.05 µs | 96.92 µs (Lua 5.4) | 1.38× |
+| histogram | 291.79 µs | 22.52 µs | 56.11 µs (LuaJIT) | 2.49× |
+| host-calls | 98.53 µs | 7.86 µs | 34.95 µs (Guile) | 4.45× |
 
-Cold timing includes engine creation, loading the source, and the first
-checked call. Warm timings are per-call averages within a batch, and the warm
-p95 is computed over those averages. The host was shared during measurement.
-The [raw samples](bench/results-2026-12-03.jsonl) include all checksums and
-per-round statistics.
+The bytecode engine led the published cold dispatch and host-call medians.
+The prepared backend led the four warm medians and warm p95 comparisons.
+
+**Portable Scheme variants.** Compared against Chez, Guile, and Steel using
+the same Scheme source for every implementation.
+
+| Workload | Bytecode warm | Prepared Rust warm | Fastest peer warm | Prepared speedup |
+| --- | ---: | ---: | ---: | ---: |
+| dispatch | 74.1 ns | 5.4 ns | 101.4 ns (Chez) | 18.62× |
+| arithmetic | 629.78 µs | 59.83 µs | 90.88 µs (Chez) | 1.52× |
+| histogram | 399.91 µs | 21.09 µs | 56.11 µs (Chez) | 2.66× |
+| host-calls | 132.56 µs | 11.06 µs | 35.06 µs (Guile) | 3.17× |
+
+Prepared Rust also led the four warm p95 comparisons on these variants.
+
+[Raw measurements](bench/results-2026-12-03-backends.jsonl) include cold
+source-load timing, warm p95, per-sample values, and separately labeled
+prepared first calls and build time.
 
 ## Correctness checks
 
@@ -101,5 +148,6 @@ invocation, macro bindings, multiple values, heap collection, mutable packed
 lists, and agreement between optimized and interpreted loops. The benchmark
 grader passed all 27 held-back cases for the reference transfer ledger and all
 513 cases for 19 archived Scheme ledger submissions previously accepted by the
-existing Scheme adapters. These results cover the tested programs and their
-callback traces. R7RS-small conformance requires a separate test suite.
+existing Scheme adapters. Before timing, the prepared runner compared outputs
+and callback traces against the bytecode engine on 109 additional cases per
+suite. R7RS-small conformance requires a separate test suite.

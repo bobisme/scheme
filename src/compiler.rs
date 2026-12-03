@@ -5,8 +5,7 @@ use crate::{
     macros::{Transformer, spelling},
     primitives::Primitive,
     reader::Datum,
-    specialize::{self, Kernel, Operand, Pattern},
-    vm::{Engine, Function, Index, Object, Op, Reg, Value},
+    vm::{Engine, Function, Index, Object, Op, Operand, Reg, Value},
 };
 
 pub(crate) fn compile(vm: &mut Engine, source: &[Datum]) -> Result<Index> {
@@ -24,6 +23,7 @@ pub(crate) fn compile(vm: &mut Engine, source: &[Datum]) -> Result<Index> {
     let out = compiler.slots(1)?;
     compiler.sequence(source, out, true, true)?;
     compiler.emit(Op::Return(out));
+    compiler.optimize_registers();
     let entry = compiler.vm.functions.len() as Index;
     compiler.vm.functions.extend(compiler.functions);
     compiler.vm.macros = compiler.macros;
@@ -78,10 +78,92 @@ impl Compiler<'_> {
             arity: 0,
             rest: false,
             captures: Vec::new(),
-            kernels: Vec::new(),
             locals: Vec::new(),
+            continuation_cells: Vec::new(),
         });
         id
+    }
+
+    fn optimize_registers(&mut self) {
+        let first_function = self.vm.functions.len();
+        // A capture needs a cell only if this function or a descendant writes
+        // to its location. Propagate writes to their original bindings first.
+        let mut written: Vec<Vec<bool>> = self
+            .functions
+            .iter()
+            .map(|function| {
+                let mut slots = vec![false; usize::from(function.slots)];
+                for &op in &function.code {
+                    if let Op::Assign(slot, _) = op {
+                        slots[usize::from(slot)] = true;
+                    }
+                }
+                slots
+            })
+            .collect();
+        for index in (0..self.functions.len()).rev() {
+            for &op in &self.functions[index].code {
+                if let Op::Closure(_, child) = op {
+                    let child = child as usize - first_function;
+                    for &(local, source, _) in &self.functions[child].captures {
+                        if written[child][usize::from(local)] {
+                            written[index][usize::from(source)] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Captures inherit the defining binding's storage, including when an
+        // intermediate procedure only forwards an outer binding.
+        for index in 0..self.functions.len() {
+            let (prior, children) = self.functions.split_at_mut(index + 1);
+            let function = &mut prior[index];
+            let boxed = &mut written[index];
+            for &(local, _, cell) in &function.captures {
+                boxed[usize::from(local)] = cell;
+            }
+            for &op in &function.code {
+                if let Op::Closure(_, child) = op {
+                    let child = child as usize - first_function;
+                    for (_, source, cell) in &mut children[child - index - 1].captures {
+                        *cell = boxed[usize::from(*source)];
+                    }
+                }
+            }
+            function.continuation_cells.extend(
+                function
+                    .locals
+                    .iter()
+                    .copied()
+                    .filter(|&slot| boxed[usize::from(slot)]),
+            );
+            let specialize = |operand: &mut Operand| {
+                if let Operand::Binding(reg) = *operand
+                    && !boxed[usize::from(reg)]
+                {
+                    *operand = Operand::Register(reg);
+                }
+            };
+            for op in &mut function.code {
+                match op {
+                    Op::Copy(out, input) if !boxed[usize::from(*input)] => {
+                        *op = Op::Move(*out, *input)
+                    }
+                    Op::Unary(_, _, operand) => specialize(operand),
+                    Op::Binary(_, _, left, right) | Op::Numeric(_, _, left, right) => {
+                        specialize(left);
+                        specialize(right);
+                    }
+                    Op::VectorSet(_, vector, index, value) => {
+                        specialize(vector);
+                        specialize(index);
+                        specialize(value);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     fn code(&mut self) -> &mut Vec<Op> {
@@ -99,9 +181,7 @@ impl Compiler<'_> {
         let code = self.code();
         let target = code.len();
         match &mut code[ip] {
-            Op::Jump(to) | Op::JumpTrue(_, to) | Op::JumpFalse(_, to) | Op::Kernel(_, _, to) => {
-                *to = target
-            }
+            Op::Jump(to) | Op::JumpTrue(_, to) | Op::JumpFalse(_, to) => *to = target,
             _ => unreachable!(),
         }
     }
@@ -167,10 +247,10 @@ impl Compiler<'_> {
             .collect::<Vec<_>>();
         for function in active.into_iter().skip_while(|&function| function <= owner) {
             let definition = &mut self.functions[function];
-            source = if let Some(&(local, _)) = definition
+            source = if let Some(&(local, _, _)) = definition
                 .captures
                 .iter()
-                .find(|&&(_, parent)| parent == source)
+                .find(|&&(_, parent, _)| parent == source)
             {
                 local
             } else {
@@ -178,7 +258,7 @@ impl Compiler<'_> {
                 definition.slots = local
                     .checked_add(1)
                     .ok_or_else(|| syntax("too many captures"))?;
-                definition.captures.push((local, source));
+                definition.captures.push((local, source, false));
                 local
             };
         }
@@ -574,7 +654,11 @@ impl Compiler<'_> {
             }
             Datum::Vector(items) => {
                 self.quasiquote_list(items, None, out, depth)?;
-                self.emit(Op::Unary(out, Primitive::ListToVector, out));
+                self.emit(Op::Unary(
+                    out,
+                    Primitive::ListToVector,
+                    Operand::Register(out),
+                ));
             }
             datum => {
                 let value = self.literal(datum);
@@ -617,7 +701,12 @@ impl Compiler<'_> {
             } else {
                 Primitive::Cons
             };
-            self.emit(Op::Binary(out, op, slot, out));
+            self.emit(Op::Binary(
+                out,
+                op,
+                Operand::Register(slot),
+                Operand::Register(out),
+            ));
         }
         Ok(())
     }
@@ -648,7 +737,12 @@ impl Compiler<'_> {
                 for datum in choices.list()? {
                     let value = self.literal(datum);
                     self.set_constant(out, value);
-                    self.emit(Op::Binary(out, Primitive::Eqv, key_slot, out));
+                    self.emit(Op::Binary(
+                        out,
+                        Primitive::Eqv,
+                        Operand::Register(key_slot),
+                        Operand::Register(out),
+                    ));
                     matches.push(self.emit(Op::JumpTrue(out, 0)));
                 }
                 let next = self.emit(Op::Jump(0));
@@ -745,7 +839,6 @@ impl Compiler<'_> {
                 params.push(param.clone());
                 self.expr(initializer, inputs + i as Reg, false, false)?;
             }
-            let fast = self.loop_kernel(name, &params, body, inputs, out)?;
             self.scopes.push(HashMap::new());
             let loop_slot = self.slots(1)?;
             self.bind(name, loop_slot)?;
@@ -758,9 +851,6 @@ impl Compiler<'_> {
                 Op::Call(out, lambda, inputs, bindings.len() as Reg)
             });
             self.scopes.pop();
-            if let Some(fast) = fast {
-                self.patch(fast);
-            }
             return Ok(());
         }
         let scope_count = self.scopes.len();
@@ -800,105 +890,6 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn loop_kernel(
-        &mut self,
-        name: &str,
-        params: &[Datum],
-        body: &[Datum],
-        inputs: Reg,
-        out: Reg,
-    ) -> Result<Option<usize>> {
-        let visible = |op: &str| name != op && params.iter().all(|param| param.name() != Some(op));
-        let primitive = |op: &str| visible(op).then(|| self.primitive(op)).flatten();
-        let keyword = |op: &str| {
-            visible(op)
-                && self.binding(op).is_none()
-                && !self.vm.globals.contains_key(op)
-                && !self.macros.contains_key(op)
-        };
-        let pattern = match params {
-            [i, a] => specialize::counted(
-                name,
-                identifier(i)?,
-                identifier(a)?,
-                body,
-                primitive,
-                keyword,
-            ),
-            [list] => specialize::vector_update(name, identifier(list)?, body, primitive, keyword),
-            _ => None,
-        };
-        let mut operand = |datum: &Datum| -> Result<Option<Operand>> {
-            Ok(match datum {
-                Datum::Int(n) => Some(Operand::Constant(*n)),
-                Datum::Name(name) => self.local(name)?.map(Operand::Slot),
-                _ => None,
-            })
-        };
-        let kernel = match pattern {
-            Some(Pattern::ModularFold {
-                limit,
-                multiplier,
-                divisor,
-            }) => {
-                let Some(limit) = operand(limit)? else {
-                    return Ok(None);
-                };
-                Kernel::ModularFold {
-                    counter: inputs,
-                    accumulator: inputs + 1,
-                    limit,
-                    multiplier,
-                    divisor,
-                }
-            }
-            Some(Pattern::HostFold {
-                limit,
-                callback,
-                args,
-            }) => {
-                let Some(limit) = operand(limit)? else {
-                    return Ok(None);
-                };
-                if self.binding(callback).is_some() {
-                    return Ok(None);
-                }
-                let Some(&callback) = self.vm.globals.get(callback) else {
-                    return Ok(None);
-                };
-                Kernel::HostFold {
-                    counter: inputs,
-                    accumulator: inputs + 1,
-                    limit,
-                    callback,
-                    args,
-                }
-            }
-            Some(Pattern::VectorUpdate {
-                vector,
-                divisor,
-                increment,
-            }) => {
-                let (Some(vector), Some(divisor), Some(increment)) =
-                    (operand(vector)?, operand(divisor)?, operand(increment)?)
-                else {
-                    return Ok(None);
-                };
-                Kernel::VectorUpdate {
-                    list: inputs,
-                    vector,
-                    divisor,
-                    increment,
-                }
-            }
-            None => return Ok(None),
-        };
-        let kernels = &mut self.functions[self.current].kernels;
-        let index = kernels.len() as Index;
-        kernels.push(kernel);
-        Ok(Some(self.emit(Op::Kernel(out, index, 0))))
-    }
-
     fn application(
         &mut self,
         operator: &Datum,
@@ -918,25 +909,90 @@ impl Compiler<'_> {
                         | Primitive::Values
                 )
             });
-        let function = if primitive.is_none() {
-            let slot = self.slots(1)?;
-            self.expr(operator, slot, false, false)?;
-            slot
+        if let Some(p) = primitive {
+            let op = match args {
+                [a] => Op::Unary(out, p, self.operand(a, true)?),
+                [a, b] => {
+                    let left = self.operand(a, self.trivial(b))?;
+                    let right = self.operand(b, true)?;
+                    if matches!(
+                        p,
+                        Primitive::Add
+                            | Primitive::Sub
+                            | Primitive::Mul
+                            | Primitive::NumEq
+                            | Primitive::Lt
+                            | Primitive::Le
+                            | Primitive::Gt
+                            | Primitive::Ge
+                            | Primitive::Mod
+                            | Primitive::Rem
+                            | Primitive::FloorRem
+                            | Primitive::TruncRem
+                    ) {
+                        Op::Numeric(out, p, left, right)
+                    } else {
+                        Op::Binary(out, p, left, right)
+                    }
+                }
+                [vector, index, value] if p == Primitive::VectorSet => {
+                    let vector =
+                        self.operand(vector, self.trivial(index) && self.trivial(value))?;
+                    let index = self.operand(index, self.trivial(value))?;
+                    let value = self.operand(value, true)?;
+                    Op::VectorSet(out, vector, index, value)
+                }
+                _ => {
+                    let inputs = self.arguments(args)?;
+                    Op::Prim(out, p, inputs, args.len() as Reg)
+                }
+            };
+            self.emit(op);
+            return Ok(());
+        }
+        let function = self.slots(1)?;
+        self.expr(operator, function, false, false)?;
+        let inputs = self.arguments(args)?;
+        let count = args.len() as Reg;
+        self.emit(if tail {
+            Op::Tail(function, inputs, count)
         } else {
-            0
-        };
+            Op::Call(out, function, inputs, count)
+        });
+        Ok(())
+    }
+
+    fn trivial(&self, datum: &Datum) -> bool {
+        matches!(
+            datum,
+            Datum::Int(_) | Datum::Bool(_) | Datum::Char(_) | Datum::Float(_)
+        ) || datum
+            .name()
+            .is_some_and(|name| self.binding(name).is_some())
+    }
+
+    fn operand(&mut self, datum: &Datum, late: bool) -> Result<Operand> {
+        if let Datum::Int(value) = datum
+            && let Ok(value) = i32::try_from(*value)
+        {
+            return Ok(Operand::Integer(value));
+        }
+        if late
+            && let Some(name) = datum.name()
+            && let Some(slot) = self.local(name)?
+        {
+            return Ok(Operand::Binding(slot));
+        }
+        let slot = self.slots(1)?;
+        self.expr(datum, slot, false, false)?;
+        Ok(Operand::Register(slot))
+    }
+
+    fn arguments(&mut self, args: &[Datum]) -> Result<Reg> {
         let inputs = self.slots(args.len())?;
         for (i, arg) in args.iter().enumerate() {
             self.expr(arg, inputs + i as Reg, false, false)?;
         }
-        let op = match (primitive, args.len() as Reg) {
-            (Some(p), 1) => Op::Unary(out, p, inputs),
-            (Some(p), 2) => Op::Binary(out, p, inputs, inputs + 1),
-            (Some(p), count) => Op::Prim(out, p, inputs, count),
-            (None, count) if tail => Op::Tail(function, inputs, count),
-            (None, count) => Op::Call(out, function, inputs, count),
-        };
-        self.emit(op);
-        Ok(())
+        Ok(inputs)
     }
 }
