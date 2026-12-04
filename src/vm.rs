@@ -1,4 +1,5 @@
 pub(crate) mod dynamic;
+pub(crate) mod records;
 pub(crate) mod typed;
 
 use crate::libraries::{Binding, Entry, Libraries, TOP_LEVEL};
@@ -88,6 +89,8 @@ pub(crate) enum Op {
     Return(Reg),
     Dynamic(dynamic::Instruction),
     CaseProcedure(Reg, Reg, Reg),
+    RecordType(Reg),
+    Record(Reg, Reg, records::RecordAction),
 }
 
 pub(crate) struct Function {
@@ -127,6 +130,8 @@ pub(crate) enum Object {
     Transfer(dynamic::Transfer),
     Condition(Value, Value),
     CaseProcedure(Box<[Value]>),
+    RecordType,
+    Record(ObjectRef, Box<[Value]>),
 }
 
 #[derive(Clone, Copy)]
@@ -266,6 +271,10 @@ impl Engine {
                 Object::Parameter(parameter) => parameter.trace(&mut pending),
                 Object::Transfer(transfer) => transfer.trace(&mut pending),
                 Object::Condition(message, irritants) => pending.extend([*message, *irritants]),
+                Object::Record(kind, fields) => {
+                    pending.push(Value::Object(*kind));
+                    pending.extend(fields);
+                }
                 _ => {}
             }
         }
@@ -667,6 +676,8 @@ impl Engine {
                     Object::Symbol(s) => out.push_str(s),
                     Object::Values(_) => out.push_str("#<multiple values>"),
                     Object::Condition(..) => out.push_str("#<error-object>"),
+                    Object::RecordType => out.push_str("#<record-type>"),
+                    Object::Record(..) => out.push_str("#<record>"),
                     _ => out.push_str("#<procedure>"),
                 }
             }
@@ -1309,6 +1320,13 @@ impl Engine {
                     let first = at(first);
                     let clauses = self.registers[first..first + usize::from(count)].into();
                     self.registers[at(out)] = self.allocate(Object::CaseProcedure(clauses));
+                }
+                Op::RecordType(out) => self.registers[at(out)] = self.allocate(Object::RecordType),
+                Op::Record(out, kind, action) => {
+                    let Value::Object(kind) = self.registers[at(kind)] else {
+                        unreachable!("record procedures capture their type token");
+                    };
+                    self.registers[at(out)] = self.record_action(base, kind, action)?;
                 }
                 Op::Tail(..) => {}
                 Op::Prim(out, p, first, count) => {

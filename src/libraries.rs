@@ -94,6 +94,7 @@ base_syntax! {
     "case",
     "cond",
     "define",
+    "define-record-type",
     "define-syntax",
     "define-values",
     "do",

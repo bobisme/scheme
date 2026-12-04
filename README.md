@@ -49,8 +49,9 @@ The instruction limit covers all initializers and the program body in one
 
 The current runtime implements an R7RS-small subset. It includes lexical
 closures, proper tail calls for supported tail positions, mutable pairs and
-vectors, fixed-width exact integers, flonums, quasiquotation, multiple values,
-and first-class continuations. Saved continuations restore `dynamic-wind`
+vectors, generative records, fixed-width exact integers, flonums,
+quasiquotation, multiple values, and first-class continuations. Saved
+continuations restore `dynamic-wind`
 extents, `parameterize` bindings, and `with-exception-handler` scopes. Scheme
 exceptions can be raised with `raise`, `raise-continuable`, or `error` and
 handled with `guard`. Hygienic `syntax-rules` transformers support nested
@@ -65,7 +66,7 @@ rest arguments.
 
 Full R7RS-small conformance remains open. In particular, the runtime needs the
 remaining library declarations and source resolution, standard libraries,
-additional core forms, ports, records, bytevectors, numeric and
+additional core forms, ports, bytevectors, numeric and
 reader extensions, and full conformance testing. Exact integers use checked
 64-bit arithmetic. Code and interned symbols remain resident for the life of
 the engine. An optional instruction limit bounds VM dispatches per entry.
@@ -257,9 +258,9 @@ Scheme exception handlers. It reports a group's first reader, compiler, or
 unhandled runtime error and leaves later assertions in that group uncounted.
 The command returns a failing exit status for any incomplete or failing group.
 
-The run after adding local syntax and `guard` passed all 192 assertions it
-reached. Five of 18 groups completed and 13 stopped. The completed groups
-cover primitive expression types, macros, equivalence predicates, booleans,
+The run after adding record types passed all 197 assertions it reached.
+Six of 18 groups completed and 12 stopped. The completed groups cover primitive
+expression types, macros, program structure, equivalence predicates, booleans,
 and symbols. The exceptions group passed four assertions and stopped at
 `file-error?`.
 [Upstream tests](https://github.com/ashinn/chibi-scheme/blob/84def8060785de272ad7dbd31b03c7aad959869b/tests/r7rs-tests.scm)

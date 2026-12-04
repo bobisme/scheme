@@ -1,3 +1,5 @@
+mod records;
+
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
@@ -328,6 +330,7 @@ impl Compiler<'_> {
                         self.define_global(self.namespace, identifier(name)?)?;
                     }
                 }
+                Some(("define-record-type", args)) => self.declare_record(args, true)?,
                 Some(("begin", rest)) => self.globals(rest)?,
                 _ => {}
             }
@@ -467,6 +470,10 @@ impl Compiler<'_> {
                         self.bind(identifier(name)?, slot)?;
                     }
                     definitions.push(("define-values", form));
+                }
+                Some("define-record-type") => {
+                    self.declare_record(args, false)?;
+                    definitions.push(("define-record-type", form));
                 }
                 _ => break (form, depth),
             }
@@ -922,10 +929,10 @@ impl Compiler<'_> {
                 self.define_macro(identifier(name)?, transformer)?;
                 self.set_constant(out, Value::Unspecified);
             }
-            Some(kind @ ("define" | "define-values")) if global => {
+            Some(kind @ ("define" | "define-values" | "define-record-type")) if global => {
                 self.compile_definition(kind, args, out, true)?;
             }
-            Some("define" | "define-values" | "define-syntax") => {
+            Some("define" | "define-values" | "define-syntax" | "define-record-type") => {
                 return Err(syntax("definitions must occur at the start of the body"));
             }
             Some("set!") => {
@@ -961,6 +968,7 @@ impl Compiler<'_> {
         global: bool,
     ) -> Result<()> {
         match kind {
+            "define-record-type" => self.compile_record(args, out, global)?,
             "define-values" => {
                 let [params, initializer] = args else {
                     return Err(syntax("define-values needs formals and initializer"));
