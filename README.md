@@ -227,4 +227,30 @@ existing Scheme adapters. The trace update passed the 27 reference cases and
 270 held-back cases from ten accepted archived submissions. Before timing,
 the prepared runner compared outputs
 and callback traces against the bytecode engine on 109 additional cases per
-suite. R7RS-small conformance requires a separate test suite.
+suite.
+
+### Chibi R7RS baseline
+
+Run the upstream test groups from Chibi commit
+`84def8060785de272ad7dbd31b03c7aad959869b`.
+
+```sh
+curl -fsSL -o /tmp/chibi-r7rs-tests.scm \
+  https://raw.githubusercontent.com/ashinn/chibi-scheme/84def8060785de272ad7dbd31b03c7aad959869b/tests/r7rs-tests.scm
+cargo run --release --example chibi_r7rs -- /tmp/chibi-r7rs-tests.scm
+```
+
+The upstream file has SHA-256
+`1d712e27d81f7a04c2efefb004d786db512c4855bc6028100990501564810be5`.
+The runner evaluates each group body from source in a fresh engine with an
+instruction limit. It supplies a small assertion library in the embedding
+environment, uses `equal?` for comparisons, and counts error checks as skipped
+while Scheme exception handlers are absent. It reports a group's first reader,
+compiler, or runtime error and leaves later assertions in that group uncounted.
+The command returns a failing exit status for any incomplete or failing group.
+
+The first run passed 2 of 18 groups and stopped in 16. Of 122 assertions
+reached, 118 passed and 4 error checks were skipped. Primitive expression types
+and equivalence predicates completed. Other groups exposed gaps in local syntax,
+reader and numeric support, base procedures, ports, and exceptions. This is a
+partial coverage baseline. [Upstream tests](https://github.com/ashinn/chibi-scheme/blob/84def8060785de272ad7dbd31b03c7aad959869b/tests/r7rs-tests.scm)
