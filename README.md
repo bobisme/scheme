@@ -72,11 +72,13 @@ Text and binary memory ports work with `parameterize` and `call-with-port`.
 Each engine starts with an empty textual input port and independent buffered
 textual output and error ports. Retrieve buffered output with
 `get-output-string` or `get-output-bytevector`. The `(scheme read)` and
-`(scheme write)` libraries provide basic datum I/O, including `display` and
-`write-simple`. The default engine has no file operations. Its `(scheme base)`
+`(scheme write)` libraries preserve cyclic data through datum labels.
+`write-shared` also preserves sharing of acyclic pairs and vectors.
+`write-simple` reports an error for cycles. The default engine has no
+file operations. Its `(scheme base)`
 provides `file-error?`, which returns `#f` for the conditions it generates.
 Malformed datum input through `read` produces a condition recognized by
-`read-error?`. Datum labels and shared writers are pending.
+`read-error?`.
 
 Full R7RS-small conformance remains open. In particular, the runtime needs the
 remaining library declarations and source resolution, standard library

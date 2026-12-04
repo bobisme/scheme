@@ -126,7 +126,7 @@ base_syntax! {
 fn base_primitive(name: &str) -> bool {
     !matches!(
         name,
-        "caddr" | "cadddr" | "read" | "write" | "write-simple" | "display"
+        "caddr" | "cadddr" | "read" | "write" | "write-shared" | "write-simple" | "display"
     )
 }
 
@@ -446,7 +446,9 @@ impl Engine {
                     "base" => base_primitive(name),
                     "cxr" => matches!(name, "caddr" | "cadddr"),
                     "read" => name == "read",
-                    "write" => matches!(name, "write" | "write-simple" | "display"),
+                    "write" => {
+                        matches!(name, "write" | "write-shared" | "write-simple" | "display")
+                    }
                     _ => false,
                 };
                 included.then(|| (name.to_owned(), Binding::Primitive(primitive)))

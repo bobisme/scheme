@@ -85,7 +85,7 @@ primitives! {
     ReadString => "read-string", CharReady => "char-ready?",
     ReadU8 => "read-u8", PeekU8 => "peek-u8", U8Ready => "u8-ready?",
     ReadBytevector => "read-bytevector", ReadBytevectorInto => "read-bytevector!",
-    Write => "write", WriteSimple => "write-simple", Display => "display",
+    Write => "write", WriteShared => "write-shared", WriteSimple => "write-simple", Display => "display",
     WriteChar => "write-char", WriteString => "write-string", Newline => "newline",
     WriteU8 => "write-u8", WriteBytevector => "write-bytevector", FlushOutputPort => "flush-output-port",
     CallWithPort => "call-with-port",

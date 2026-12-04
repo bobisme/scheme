@@ -2,12 +2,13 @@ use std::fmt::Write;
 
 use crate::{
     Error, Result,
-    macros::spelling,
     primitives::{Primitive, arity, index, text},
     reader::{self, Datum},
 };
 
-use super::{Engine, Object, Value, bytevectors, dynamic::Parameter};
+use super::{
+    Engine, Object, Value, bytevectors, datums::LiteralCache, dynamic::Parameter, writer::Mode,
+};
 
 // The primitive table keeps this group together. CallWithPort has its
 // own VM frame to keep the user's callback in the normal call machinery.
@@ -74,35 +75,6 @@ impl From<Error> for PortError {
 type PortResult<T> = std::result::Result<T, PortError>;
 
 impl Engine {
-    pub(crate) fn datum(&mut self, datum: &Datum, mutable: bool) -> Value {
-        match datum {
-            Datum::Int(n) => Value::Integer(*n),
-            Datum::Float(n) => Value::Float(*n),
-            Datum::Bool(b) => Value::Boolean(*b),
-            Datum::Char(c) => Value::Character(*c),
-            Datum::Text(s) => self.allocate(Object::Text(s.clone())),
-            Datum::Name(name) => self.symbol(spelling(name)),
-            Datum::List(values, tail) => {
-                let mut result = tail
-                    .as_ref()
-                    .map_or(Value::Nil, |tail| self.datum(tail, mutable));
-                for value in values.iter().rev() {
-                    let value = self.datum(value, mutable);
-                    result = self.allocate(Object::Pair(value, result, mutable));
-                }
-                result
-            }
-            Datum::Vector(values) => {
-                let values = values
-                    .iter()
-                    .map(|value| self.datum(value, mutable))
-                    .collect();
-                self.allocate(Object::Vector(values, mutable))
-            }
-            Datum::Bytevector(values) => self.allocate(Object::Bytevector(values.clone(), mutable)),
-        }
-    }
-
     pub(crate) fn primitive_value(&mut self, primitive: Primitive) -> Value {
         if let Some(current) = Current::from_primitive(primitive) {
             self.port_parameter(current)
@@ -201,9 +173,12 @@ impl Engine {
                     .map_err(|e| PortError(e, true))?;
                 input.position += consumed;
                 input.fold_case = fold_case;
-                Ok(datum
-                    .as_ref()
-                    .map_or(Value::Eof, |datum| self.datum(datum, true)))
+                match datum {
+                    Some(datum) => LiteralCache::default()
+                        .build(self, &datum, true)
+                        .map_err(|error| PortError(error, true)),
+                    None => Ok(Value::Eof),
+                }
             }
             ReadString | ReadLine => {
                 if remainder.is_empty() && (p == ReadLine || count != 0) {
@@ -438,9 +413,17 @@ impl Engine {
             (ReadBytevectorInto, [dest, optional @ ..]) if optional.len() <= 3 => {
                 self.read_binary_into(*dest, optional)?
             }
-            (Write | Display | WriteSimple, [value, optional @ ..]) if optional.len() <= 1 => {
+            (Write | Display | WriteShared | WriteSimple, [value, optional @ ..])
+                if optional.len() <= 1 =>
+            {
                 let port = self.select_port(optional.first(), Current::Output)?;
-                let text = self.format_datum(*value, p == Display)?;
+                let mode = match p {
+                    Display => Mode::Display,
+                    WriteShared => Mode::Shared,
+                    WriteSimple => Mode::Simple,
+                    _ => Mode::Write,
+                };
+                let text = self.format_datum(*value, mode)?;
                 self.write_text(port, &text)?
             }
             (WriteChar, [Value::Character(ch), optional @ ..]) if optional.len() <= 1 => {

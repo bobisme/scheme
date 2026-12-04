@@ -3,7 +3,7 @@ mod records;
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use crate::{
@@ -11,9 +11,10 @@ use crate::{
     libraries::{Binding, Entry, Namespace, TOP_LEVEL, implicit},
     macros::{Mark, Transformer, spelling},
     primitives::Primitive,
-    reader::{self, Datum},
+    reader::{self, Datum, Label},
     vm::{
         Engine, Function, Index, Op, Operand, Reg, Value,
+        datums::LiteralCache,
         dynamic::{Builtin, Instruction},
     },
 };
@@ -60,6 +61,8 @@ pub(crate) fn compile(vm: &mut Engine, source: &[Datum], namespace: Namespace) -
         current: 0,
         macro_changes: Vec::new(),
         expansion_depth: 0,
+        literals: LiteralCache::default(),
+        active_labels: Vec::new(),
     };
     compiler.reserve_function();
     let compiled = compiler.globals(source).and_then(|()| {
@@ -101,6 +104,8 @@ struct Compiler<'a> {
     current: usize,
     macro_changes: Vec<(String, Option<Entry>)>,
     expansion_depth: usize,
+    literals: LiteralCache,
+    active_labels: Vec<(usize, usize)>,
 }
 
 struct Scope {
@@ -316,6 +321,12 @@ impl Compiler<'_> {
 
     fn globals(&mut self, forms: &[Datum]) -> Result<()> {
         for datum in forms {
+            if let Datum::Label(label) = datum {
+                self.expand_labeled_syntax(label, |compiler, source| {
+                    compiler.globals(std::slice::from_ref(source))
+                })?;
+                continue;
+            }
             let Ok(form) = datum.list() else { continue };
             match form
                 .split_first()
@@ -496,8 +507,33 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn literal(&mut self, datum: &Datum) -> Value {
-        self.vm.datum(datum, false)
+    fn literal(&mut self, datum: &Datum) -> Result<Value> {
+        self.literals.build(self.vm, datum, false)
+    }
+
+    fn expand_labeled_syntax<T>(
+        &mut self,
+        label: &Label,
+        expand: impl FnOnce(&mut Self, &Datum) -> Result<T>,
+    ) -> Result<T> {
+        let table = label
+            .table
+            .as_ref()
+            .ok_or_else(|| syntax("missing datum label table"))?;
+        let (slot, target) = table.target(label.slot);
+        let identity = (Arc::as_ptr(table) as usize, slot);
+        if self.active_labels.contains(&identity) {
+            return Err(syntax("circular datum label outside a literal"));
+        }
+        if self.active_labels.len() >= 192 {
+            return Err(syntax("datum nesting limit exceeded"));
+        }
+        let mut target = target.clone();
+        reader::attach_label_table(&mut target, table);
+        self.active_labels.push(identity);
+        let result = expand(self, &target);
+        self.active_labels.pop();
+        result
     }
 
     fn variable(&mut self, name: &str, out: Reg) -> Result<()> {
@@ -791,8 +827,17 @@ impl Compiler<'_> {
             Datum::List(forms, None) if !forms.is_empty() => forms,
             Datum::List(..) => return Err(syntax("expected a nonempty proper expression")),
             Datum::Name(name) => return self.variable(name, out),
+            Datum::Label(label)
+                if label.table.as_ref().is_some_and(|table| {
+                    matches!(table.target(label.slot).1, Datum::Name(_) | Datum::List(..))
+                }) =>
+            {
+                return self.expand_labeled_syntax(label, |compiler, source| {
+                    compiler.expr(source, out, tail, global)
+                });
+            }
             datum => {
-                let value = self.literal(datum);
+                let value = self.literal(datum)?;
                 self.set_constant(out, value);
                 return Ok(());
             }
@@ -819,7 +864,7 @@ impl Compiler<'_> {
                 let [value] = args else {
                     return Err(syntax("quote expects one datum"));
                 };
-                let value = self.literal(value);
+                let value = self.literal(value)?;
                 self.set_constant(out, value);
             }
             Some("quasiquote") => {
@@ -1061,8 +1106,7 @@ impl Compiler<'_> {
         };
         let mut diagnostic = format!("syntax-error: {message}");
         for datum in irritants {
-            let value = self.literal(datum);
-            if let Ok(irritant) = self.vm.write(value) {
+            if let Ok(irritant) = self.literal(datum).and_then(|value| self.vm.write(value)) {
                 diagnostic.push(' ');
                 diagnostic.push_str(&irritant);
             }
@@ -1174,6 +1218,11 @@ impl Compiler<'_> {
 
     fn quasiquote(&mut self, datum: &Datum, out: Reg, depth: usize) -> Result<()> {
         match datum {
+            Datum::Label(label) => {
+                self.expand_labeled_syntax(label, |compiler, source| {
+                    compiler.quasiquote(source, out, depth)
+                })?;
+            }
             Datum::List(items, tail) => {
                 let nesting = match items.as_slice() {
                     [name, inner] if tail.is_none() => match (self.syntax_of(name), depth) {
@@ -1201,7 +1250,7 @@ impl Compiler<'_> {
                 ));
             }
             datum => {
-                let value = self.literal(datum);
+                let value = self.literal(datum)?;
                 self.set_constant(out, value);
             }
         }
@@ -1275,7 +1324,7 @@ impl Compiler<'_> {
             } else {
                 let mut matches = Vec::new();
                 for datum in choices.list()? {
-                    let value = self.literal(datum);
+                    let value = self.literal(datum)?;
                     self.set_constant(out, value);
                     self.emit(Op::Binary(
                         out,

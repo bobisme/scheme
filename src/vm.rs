@@ -1,9 +1,11 @@
 pub(crate) mod bytevectors;
+pub(crate) mod datums;
 pub(crate) mod dynamic;
 mod lists;
 pub(crate) mod ports;
 pub(crate) mod records;
 pub(crate) mod typed;
+mod writer;
 
 use crate::libraries::{Binding, Entry, Libraries, TOP_LEVEL};
 use std::{
@@ -620,108 +622,6 @@ impl Engine {
             }
         }
         Ok(Value::Unspecified)
-    }
-
-    /// Format a Scheme value using readable datum syntax where available.
-    pub fn write(&self, value: Value) -> Result<String> {
-        self.format_datum(value, false)
-    }
-
-    fn format_datum(&self, value: Value, display: bool) -> Result<String> {
-        let mut output = String::new();
-        self.write_into(value, &mut output, 0, display)?;
-        Ok(output)
-    }
-
-    fn write_into(
-        &self,
-        value: Value,
-        out: &mut String,
-        depth: usize,
-        display: bool,
-    ) -> Result<()> {
-        use std::fmt::Write;
-        if depth >= 192 {
-            return Err(Error::new("datum nesting limit or cycle"));
-        }
-        match value {
-            Value::Integer(n) => write!(out, "{n}").unwrap(),
-            Value::Float(n) if n.is_nan() => out.push_str("+nan.0"),
-            Value::Float(n) if n == f64::INFINITY => out.push_str("+inf.0"),
-            Value::Float(n) if n == f64::NEG_INFINITY => out.push_str("-inf.0"),
-            Value::Float(n) => write!(out, "{n:?}").unwrap(),
-            Value::Boolean(b) => out.push_str(if b { "#t" } else { "#f" }),
-            Value::Character(c) if display => out.push(c),
-            Value::Character(c) => match c {
-                ' ' => out.push_str("#\\space"),
-                '\n' => out.push_str("#\\newline"),
-                c if c.is_control() => write!(out, "#\\x{:x}", u32::from(c)).unwrap(),
-                _ => write!(out, "#\\{c}").unwrap(),
-            },
-            Value::Nil => out.push_str("()"),
-            Value::Unspecified => out.push_str("#<unspecified>"),
-            Value::Eof => out.push_str("#<eof>"),
-            Value::Primitive(_) => out.push_str("#<procedure>"),
-            Value::Object(_) => {
-                if let Ok((car, cdr)) = self.pair(value) {
-                    out.push('(');
-                    self.write_into(car, out, depth + 1, display)?;
-                    let mut rest = cdr;
-                    let mut seen = std::collections::HashSet::new();
-                    while rest != Value::Nil {
-                        if let Ok((car, cdr)) = self.pair(rest) {
-                            if let Value::Object(reference) = rest
-                                && !seen.insert(reference.index)
-                            {
-                                return Err(Error::new("cannot write a cyclic list"));
-                            }
-                            out.push(' ');
-                            self.write_into(car, out, depth + 1, display)?;
-                            rest = cdr;
-                            continue;
-                        }
-                        out.push_str(" . ");
-                        self.write_into(rest, out, depth + 1, display)?;
-                        break;
-                    }
-                    out.push(')');
-                    return Ok(());
-                }
-                match self.object(value)? {
-                    Object::Vector(values, _) => {
-                        out.push_str("#(");
-                        for (i, value) in values.iter().enumerate() {
-                            if i != 0 {
-                                out.push(' ');
-                            }
-                            self.write_into(*value, out, depth + 1, display)?;
-                        }
-                        out.push(')');
-                    }
-                    Object::Text(s) if display => out.push_str(s),
-                    Object::Text(s) => ports::write_escaped(out, s, '"'),
-                    Object::Bytevector(bytes, _) => {
-                        out.push_str("#u8(");
-                        for (i, byte) in bytes.iter().enumerate() {
-                            if i != 0 {
-                                out.push(' ');
-                            }
-                            write!(out, "{byte}").unwrap();
-                        }
-                        out.push(')');
-                    }
-                    Object::Symbol(s) if display => out.push_str(s),
-                    Object::Symbol(s) => ports::write_symbol(out, s),
-                    Object::Values(_) => out.push_str("#<multiple values>"),
-                    Object::Condition(..) => out.push_str("#<error-object>"),
-                    Object::RecordType => out.push_str("#<record-type>"),
-                    Object::Record(..) => out.push_str("#<record>"),
-                    Object::Port(_) => out.push_str("#<port>"),
-                    _ => out.push_str("#<procedure>"),
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn allocate_global(&mut self, value: Option<Value>) -> Index {

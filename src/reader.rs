@@ -1,3 +1,5 @@
+use std::{collections::HashMap, sync::Arc};
+
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -11,6 +13,107 @@ pub(crate) enum Datum {
     List(Vec<Datum>, Option<Box<Datum>>),
     Vector(Vec<Datum>),
     Bytevector(Box<[u8]>),
+    Label(Label),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Label {
+    pub(crate) slot: usize,
+    // Targets in a label table use local slots. Only datums outside the table
+    // hold an Arc, so circular Scheme data cannot create an Arc cycle.
+    pub(crate) table: Option<Arc<LabelTable>>,
+}
+
+impl PartialEq for Label {
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot
+            && match (&self.table, &other.table) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct LabelTable {
+    targets: Vec<Datum>,
+    canonical: Vec<usize>,
+}
+
+impl LabelTable {
+    fn new(targets: Vec<Option<Datum>>) -> Result<Self> {
+        let targets: Vec<Datum> = targets
+            .into_iter()
+            .map(|target| target.ok_or_else(|| Error::new("missing datum label target")))
+            .collect::<Result<_>>()?;
+        let mut canonical = vec![None; targets.len()];
+        let mut chain = Vec::new();
+        for start in 0..targets.len() {
+            let mut slot = start;
+            while canonical[slot].is_none() {
+                canonical[slot] = Some(usize::MAX);
+                chain.push(slot);
+                if let Datum::Label(label) = &targets[slot] {
+                    slot = label.slot;
+                } else {
+                    canonical[slot] = Some(slot);
+                    break;
+                }
+            }
+            let target = canonical[slot].unwrap();
+            if target == usize::MAX {
+                return Err(Error::new("datum labels form a cycle without a datum"));
+            }
+            for slot in chain.drain(..) {
+                canonical[slot] = Some(target);
+            }
+        }
+        Ok(Self {
+            targets,
+            canonical: canonical.into_iter().map(Option::unwrap).collect(),
+        })
+    }
+
+    pub(crate) fn target(&self, slot: usize) -> (usize, &Datum) {
+        let target = self.canonical[slot];
+        (target, &self.targets[target])
+    }
+}
+
+#[derive(Default)]
+struct PendingLabels {
+    definitions: HashMap<String, usize>,
+    targets: Vec<Option<Datum>>,
+}
+
+impl PendingLabels {
+    fn finish(self, mut datum: Datum) -> Result<Datum> {
+        if !self.targets.is_empty() {
+            attach_label_table(&mut datum, &Arc::new(LabelTable::new(self.targets)?));
+        }
+        Ok(datum)
+    }
+}
+
+pub(crate) fn attach_label_table(datum: &mut Datum, table: &Arc<LabelTable>) {
+    match datum {
+        Datum::List(items, tail) => {
+            for item in items {
+                attach_label_table(item, table);
+            }
+            if let Some(tail) = tail {
+                attach_label_table(tail, table);
+            }
+        }
+        Datum::Vector(items) => {
+            for item in items {
+                attach_label_table(item, table);
+            }
+        }
+        Datum::Label(label) if label.table.is_none() => label.table = Some(Arc::clone(table)),
+        _ => {}
+    }
 }
 
 impl Datum {
@@ -33,10 +136,11 @@ pub(crate) fn read(source: &str) -> Result<Vec<Datum>> {
     let mut reader = Reader {
         rest: source,
         fold_case: false,
+        labels: PendingLabels::default(),
     };
     let mut datums = Vec::new();
-    while reader.skip(0)? {
-        datums.push(reader.datum(0)?);
+    while let Some(datum) = reader.read_top()? {
+        datums.push(datum);
     }
     Ok(datums)
 }
@@ -45,18 +149,16 @@ pub(crate) fn read_next(source: &str, fold_case: bool) -> Result<(Option<Datum>,
     let mut reader = Reader {
         rest: source,
         fold_case,
+        labels: PendingLabels::default(),
     };
-    let datum = if reader.skip(0)? {
-        Some(reader.datum(0)?)
-    } else {
-        None
-    };
+    let datum = reader.read_top()?;
     Ok((datum, source.len() - reader.rest.len(), reader.fold_case))
 }
 
 struct Reader<'a> {
     rest: &'a str,
     fold_case: bool,
+    labels: PendingLabels,
 }
 
 fn delimiter(c: char) -> bool {
@@ -64,6 +166,14 @@ fn delimiter(c: char) -> bool {
 }
 
 impl Reader<'_> {
+    fn read_top(&mut self) -> Result<Option<Datum>> {
+        if !self.skip(0)? {
+            return Ok(None);
+        }
+        let datum = self.datum(0)?;
+        std::mem::take(&mut self.labels).finish(datum).map(Some)
+    }
+
     fn next(&mut self) -> Option<char> {
         let c = self.rest.chars().next()?;
         self.rest = &self.rest[c.len_utf8()..];
@@ -96,7 +206,9 @@ impl Reader<'_> {
                     }
                 }
             } else if self.eat("#;") {
-                self.datum(depth + 1)?;
+                let enclosing = std::mem::take(&mut self.labels);
+                let discarded = self.datum(depth + 1)?;
+                std::mem::replace(&mut self.labels, enclosing).finish(discarded)?;
             } else if self.directive("#!fold-case") {
                 self.fold_case = true;
             } else if self.directive("#!no-fold-case") {
@@ -141,6 +253,9 @@ impl Reader<'_> {
         }
         if self.eat("#u8(") {
             return self.bytevector(depth);
+        }
+        if let Some(datum) = self.label(depth)? {
+            return Ok(datum);
         }
         if self.eat("\"") {
             return Ok(Datum::Text(self.escaped('"')?));
@@ -226,6 +341,40 @@ impl Reader<'_> {
                 }))
             }
         }
+    }
+
+    fn label(&mut self, depth: usize) -> Result<Option<Datum>> {
+        let Some(rest) = self.rest.strip_prefix('#') else {
+            return Ok(None);
+        };
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return Ok(None);
+        }
+        let (number, marker) = rest.split_at(digits);
+        let number = number.trim_start_matches('0');
+        let slot = if let Some(value) = marker.strip_prefix('=') {
+            let slot = self.labels.targets.len();
+            if self.labels.definitions.contains_key(number) {
+                return Err(Error::new("duplicate datum label"));
+            }
+            self.labels.definitions.insert(number.to_owned(), slot);
+            self.labels.targets.push(None);
+            self.rest = value;
+            let target = self.datum(depth + 1)?;
+            self.labels.targets[slot] = Some(target);
+            slot
+        } else if let Some(tail) = marker.strip_prefix('#') {
+            self.rest = tail;
+            *self
+                .labels
+                .definitions
+                .get(number)
+                .ok_or_else(|| Error::new("datum label is undefined"))?
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Datum::Label(Label { slot, table: None })))
     }
 
     fn list(&mut self, depth: usize, vector: bool) -> Result<Datum> {
