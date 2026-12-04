@@ -1,6 +1,26 @@
 use scheme::{Engine, Value};
 
 #[test]
+fn base_distinguishes_datum_read_errors_from_other_conditions() -> scheme::Result<()> {
+    let mut vm = Engine::new();
+    let result = vm.eval(
+        r#"(import (only (scheme base) file-error? read-error? error-object?) (scheme read))
+           (define ordinary (guard (exn (else exn)) (error "boom")))
+           (define malformed (guard (exn (else exn)) (read (open-input-string "("))))
+           (define closed (open-input-string "datum"))
+           (close-input-port closed)
+           (define invalid-port (guard (exn (else exn)) (read closed)))
+           (list (file-error? ordinary) (read-error? ordinary) (error-object? ordinary)
+                 (file-error? malformed) (read-error? malformed) (error-object? malformed)
+                 (file-error? invalid-port) (read-error? invalid-port) (error-object? invalid-port)
+                 (file-error? 42) (read-error? #f))"#,
+    )?;
+    assert_eq!(vm.write(result)?, "(#f #f #t #f #t #t #f #f #t #f #f)");
+    assert!(vm.eval("(import (scheme file))").is_err());
+    Ok(())
+}
+
+#[test]
 fn default_ports_are_engine_local_parameters_restored_with_continuations() -> scheme::Result<()> {
     let mut vm = Engine::new();
     let result = vm.eval(

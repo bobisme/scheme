@@ -53,6 +53,7 @@ primitives! {
     WithExceptionHandler => "with-exception-handler", Raise => "raise",
     RaiseContinuable => "raise-continuable", IsCondition => "error-object?",
     ConditionMessage => "error-object-message", ConditionIrritants => "error-object-irritants",
+    FileErrorP => "file-error?",
     StringLength => "string-length", StringRef => "string-ref", StringAppend => "string-append",
     StringToSymbol => "string->symbol", SymbolToString => "symbol->string",
     RaiseError => "error",
@@ -422,6 +423,9 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
         },
         Append => a,
         IsCondition => Value::Boolean(matches!(vm.object(a), Ok(Object::Condition(..)))),
+        // The built-in engine has memory ports and no operations that create
+        // file conditions.
+        FileErrorP => Value::Boolean(false),
         ConditionMessage | ConditionIrritants => {
             let Ok(Object::Condition(message, irritants, _)) = vm.object(a) else {
                 return Err(Error::new("expected an error object"));

@@ -71,12 +71,15 @@ Each engine starts with an empty textual input port and independent buffered
 textual output and error ports. Retrieve buffered output with
 `get-output-string` or `get-output-bytevector`. The `(scheme read)` and
 `(scheme write)` libraries provide basic datum I/O, including `display` and
-`write-simple`. File ports and datum labels are pending.
+`write-simple`. The default engine has no file operations. Its `(scheme base)`
+provides `file-error?`, which returns `#f` for the conditions it generates.
+Malformed datum input through `read` produces a condition recognized by
+`read-error?`. Datum labels and shared writers are pending.
 
 Full R7RS-small conformance remains open. In particular, the runtime needs the
-remaining library declarations and source resolution, standard libraries,
-additional core forms, file ports, numeric and
-reader extensions, and full conformance testing. Exact integers use checked
+remaining library declarations and source resolution, standard library
+coverage, additional core forms, numeric and reader extensions, and full
+conformance testing. Exact integers use checked
 64-bit arithmetic. Code and interned symbols remain resident for the life of
 the engine. An optional instruction limit bounds VM dispatches per entry.
 The budget includes Scheme hooks and handlers. Exhaustion reports an error
