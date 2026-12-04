@@ -124,7 +124,10 @@ base_syntax! {
 }
 
 fn base_primitive(name: &str) -> bool {
-    !matches!(name, "caddr" | "cadddr")
+    !matches!(
+        name,
+        "caddr" | "cadddr" | "read" | "write" | "write-simple" | "display"
+    )
 }
 
 pub(crate) fn implicit(name: &str) -> Option<Binding> {
@@ -441,7 +444,9 @@ impl Engine {
             let primitives = Primitive::BINDINGS.iter().filter_map(|&(name, primitive)| {
                 let included = match base {
                     "base" => base_primitive(name),
-                    "cxr" => !base_primitive(name),
+                    "cxr" => matches!(name, "caddr" | "cadddr"),
+                    "read" => name == "read",
+                    "write" => matches!(name, "write" | "write-simple" | "display"),
                     _ => false,
                 };
                 included.then(|| (name.to_owned(), Binding::Primitive(primitive)))
@@ -458,7 +463,7 @@ impl Engine {
                             .collect(),
                     ));
                 }
-                "cxr" => return Ok(Arc::new(primitives.collect())),
+                "cxr" | "read" | "write" => return Ok(Arc::new(primitives.collect())),
                 "case-lambda" => {
                     return Ok(Arc::new(Exports::from([(
                         "case-lambda".into(),

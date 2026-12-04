@@ -66,6 +66,25 @@ primitives! {
     BytevectorSet => "bytevector-u8-set!", BytevectorCopy => "bytevector-copy",
     BytevectorCopyInto => "bytevector-copy!", BytevectorAppend => "bytevector-append",
     Utf8ToString => "utf8->string", StringToUtf8 => "string->utf8",
+    MakeStringFromChars => "string",
+    CurrentInputPort => "current-input-port", CurrentOutputPort => "current-output-port",
+    CurrentErrorPort => "current-error-port",
+    PortP => "port?", InputPortP => "input-port?", OutputPortP => "output-port?",
+    TextualPortP => "textual-port?", BinaryPortP => "binary-port?",
+    InputOpenP => "input-port-open?", OutputOpenP => "output-port-open?",
+    ClosePort => "close-port", CloseInputPort => "close-input-port", CloseOutputPort => "close-output-port",
+    OpenInputString => "open-input-string", OpenOutputString => "open-output-string",
+    GetOutputString => "get-output-string", OpenInputBytevector => "open-input-bytevector",
+    OpenOutputBytevector => "open-output-bytevector", GetOutputBytevector => "get-output-bytevector",
+    Eof => "eof-object", EofP => "eof-object?", ReadErrorP => "read-error?",
+    Read => "read", ReadChar => "read-char", PeekChar => "peek-char", ReadLine => "read-line",
+    ReadString => "read-string", CharReady => "char-ready?",
+    ReadU8 => "read-u8", PeekU8 => "peek-u8", U8Ready => "u8-ready?",
+    ReadBytevector => "read-bytevector", ReadBytevectorInto => "read-bytevector!",
+    Write => "write", WriteSimple => "write-simple", Display => "display",
+    WriteChar => "write-char", WriteString => "write-string", Newline => "newline",
+    WriteU8 => "write-u8", WriteBytevector => "write-bytevector", FlushOutputPort => "flush-output-port",
+    CallWithPort => "call-with-port",
 }
 
 pub(crate) fn arity() -> Error {
@@ -118,6 +137,16 @@ fn extended(vm: &mut Engine, primitive: Primitive, args: &[Value]) -> Result<Val
         CharLe | StringLe => Ordering::is_le,
         CharGt | StringGt => Ordering::is_gt,
         CharGe | StringGe => Ordering::is_ge,
+        MakeStringFromChars => {
+            let string = args
+                .iter()
+                .map(|value| match value {
+                    Value::Character(c) => Ok(*c),
+                    _ => Err(Error::new("expected a character")),
+                })
+                .collect::<Result<String>>()?;
+            return Ok(vm.allocate(Object::Text(string)));
+        }
         _ => return bytevectors::apply(vm, primitive, args),
     };
     match primitive {
@@ -394,7 +423,7 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
         Append => a,
         IsCondition => Value::Boolean(matches!(vm.object(a), Ok(Object::Condition(..)))),
         ConditionMessage | ConditionIrritants => {
-            let Ok(Object::Condition(message, irritants)) = vm.object(a) else {
+            let Ok(Object::Condition(message, irritants, _)) = vm.object(a) else {
                 return Err(Error::new("expected an error object"));
             };
             if p == ConditionMessage {

@@ -13,7 +13,7 @@ use crate::{
     primitives::Primitive,
     reader::{self, Datum},
     vm::{
-        Engine, Function, Index, Object, Op, Operand, Reg, Value,
+        Engine, Function, Index, Op, Operand, Reg, Value,
         dynamic::{Builtin, Instruction},
     },
 };
@@ -497,29 +497,7 @@ impl Compiler<'_> {
     }
 
     fn literal(&mut self, datum: &Datum) -> Value {
-        match datum {
-            Datum::Int(n) => Value::Integer(*n),
-            Datum::Float(n) => Value::Float(*n),
-            Datum::Bool(b) => Value::Boolean(*b),
-            Datum::Char(c) => Value::Character(*c),
-            Datum::Text(s) => self.vm.allocate(Object::Text(s.clone())),
-            Datum::Name(name) => self.vm.symbol(spelling(name)),
-            Datum::List(values, tail) => {
-                let mut result = tail.as_ref().map_or(Value::Nil, |tail| self.literal(tail));
-                for value in values.iter().rev() {
-                    let value = self.literal(value);
-                    result = self.vm.allocate(Object::Pair(value, result, false));
-                }
-                result
-            }
-            Datum::Vector(values) => {
-                let values = values.iter().map(|value| self.literal(value)).collect();
-                self.vm.allocate(Object::Vector(values, false))
-            }
-            Datum::Bytevector(values) => {
-                self.vm.allocate(Object::Bytevector(values.clone(), false))
-            }
-        }
+        self.vm.datum(datum, false)
     }
 
     fn variable(&mut self, name: &str, out: Reg) -> Result<()> {
@@ -538,7 +516,10 @@ impl Compiler<'_> {
             Some(Resolved::Global(Entry {
                 binding: Binding::Primitive(primitive),
                 ..
-            })) => self.set_constant(out, Value::Primitive(primitive)),
+            })) => {
+                let value = self.vm.primitive_value(primitive);
+                self.set_constant(out, value);
+            }
             Some(_) => return Err(syntax("expected a variable or procedure")),
             None => {
                 if namespace != TOP_LEVEL {
@@ -617,7 +598,7 @@ impl Compiler<'_> {
             }
         }
         let initial = if namespace == TOP_LEVEL {
-            Primitive::find(name).map(Value::Primitive)
+            Primitive::find(name).map(|primitive| self.vm.primitive_value(primitive))
         } else {
             None
         };
@@ -1476,6 +1457,7 @@ impl Compiler<'_> {
                     | Primitive::Values
             )
             && Builtin::find(p).is_none()
+            && !crate::vm::ports::is_port_operation(p)
         {
             let op = match args {
                 [a] => Op::Unary(out, p, self.operand(a, true)?),

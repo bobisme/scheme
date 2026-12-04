@@ -6,11 +6,11 @@ use crate::{
     primitives::{Primitive, arity, index, text},
 };
 
-fn byte(value: Value) -> Result<u8> {
+pub(super) fn byte(value: Value) -> Result<u8> {
     u8::try_from(value.as_integer()?).map_err(|_| Error::new("byte out of range"))
 }
 
-fn bytes(vm: &Engine, value: Value) -> Result<&[u8]> {
+pub(super) fn bytes(vm: &Engine, value: Value) -> Result<&[u8]> {
     match vm.object(value)? {
         Object::Bytevector(bytes, _) => Ok(bytes),
         _ => Err(Error::new("expected a bytevector")),
@@ -24,7 +24,7 @@ fn offsets(args: &[Value]) -> Result<(usize, Option<usize>)> {
     ))
 }
 
-fn byte_range(len: usize, args: &[Value]) -> Result<Range<usize>> {
+pub(super) fn byte_range(len: usize, args: &[Value]) -> Result<Range<usize>> {
     let (start, end) = offsets(args)?;
     let end = end.unwrap_or(len);
     if start <= end && end <= len {
@@ -43,7 +43,7 @@ fn char_boundary(string: &str, index: usize) -> Result<usize> {
         .ok_or_else(|| Error::new("string index out of range"))
 }
 
-fn mutable_bytes(object: &mut Object) -> Result<&mut [u8]> {
+pub(super) fn mutable_bytes(object: &mut Object) -> Result<&mut [u8]> {
     match object {
         Object::Bytevector(bytes, true) => Ok(bytes),
         _ => Err(Error::new("expected a mutable bytevector")),
@@ -152,25 +152,28 @@ pub(crate) fn apply(vm: &mut Engine, p: Primitive, args: &[Value]) -> Result<Val
             return Ok(vm.allocate(Object::Text(string.to_owned())));
         }
         (StringToUtf8, [value, range @ ..]) if range.len() <= 2 => {
-            let string = text(vm, *value)?;
-            let (start, end) = offsets(range)?;
-            let first = if start == 0 {
-                0
-            } else {
-                char_boundary(string, start)?
-            };
-            let tail = &string[first..];
-            let last = if let Some(end) = end {
-                let count = end
-                    .checked_sub(start)
-                    .ok_or_else(|| Error::new("reversed string range"))?;
-                char_boundary(tail, count)?
-            } else {
-                tail.len()
-            };
-            tail.as_bytes()[..last].into()
+            string_slice(text(vm, *value)?, range)?.as_bytes().into()
         }
         _ => return Err(arity()),
     };
     Ok(vm.allocate(Object::Bytevector(data, true)))
+}
+
+pub(super) fn string_slice<'a>(string: &'a str, range: &[Value]) -> Result<&'a str> {
+    let (start, end) = offsets(range)?;
+    let first = if start == 0 {
+        0
+    } else {
+        char_boundary(string, start)?
+    };
+    let tail = &string[first..];
+    let last = if let Some(end) = end {
+        let count = end
+            .checked_sub(start)
+            .ok_or_else(|| Error::new("reversed string range"))?;
+        char_boundary(tail, count)?
+    } else {
+        tail.len()
+    };
+    Ok(&tail[..last])
 }

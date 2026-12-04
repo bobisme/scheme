@@ -34,8 +34,8 @@ impl Scope {
 }
 
 pub(crate) struct Parameter {
-    initial: Value,
-    converter: Value,
+    pub(super) initial: Value,
+    pub(super) converter: Value,
 }
 
 impl Parameter {
@@ -88,6 +88,7 @@ pub(crate) enum Builtin {
     Error,
     MakeParameter,
     ParameterBody,
+    CallWithPort,
     Transfer,
 }
 
@@ -101,6 +102,7 @@ impl Builtin {
             Primitive::RaiseError => Self::Error,
             Primitive::MakeParameter => Self::MakeParameter,
             Primitive::ParameterBody => Self::ParameterBody,
+            Primitive::CallWithPort => Self::CallWithPort,
             _ => return None,
         })
     }
@@ -108,7 +110,11 @@ impl Builtin {
     fn arity(self) -> Reg {
         match self {
             Self::Wind => 3,
-            Self::WithHandler | Self::MakeParameter | Self::ParameterBody | Self::Transfer => 2,
+            Self::WithHandler
+            | Self::MakeParameter
+            | Self::ParameterBody
+            | Self::CallWithPort
+            | Self::Transfer => 2,
             Self::Raise | Self::RaiseContinuable => 1,
             Self::Error => unreachable!("error is rewritten to raise"),
         }
@@ -183,6 +189,15 @@ impl Builtin {
                     Op::Jump(0),
                 ],
             ),
+            Self::CallWithPort => (
+                5,
+                vec![
+                    Op::Call(2, 1, 0, 1),
+                    Op::Constant(3, Value::Primitive(Primitive::ClosePort)),
+                    Op::Call(4, 3, 0, 1),
+                    Op::Return(2),
+                ],
+            ),
             Self::Error => unreachable!("error is rewritten to raise"),
         };
         Function {
@@ -229,6 +244,10 @@ impl Engine {
                 self.check_callable(args[0])?;
                 self.check_callable(args[1])?;
             }
+            Builtin::CallWithPort if args.len() == 2 => {
+                self.port(args[0])?;
+                self.check_callable(args[1])?;
+            }
             Builtin::MakeParameter => match args.as_slice() {
                 [_] => args.push(Value::Boolean(false)),
                 [_, converter] => {
@@ -244,7 +263,7 @@ impl Engine {
                     return Err(Error::new("expected an error message string"));
                 }
                 let irritants = self.list(irritants.iter().copied());
-                let condition = self.allocate(Object::Condition(message, irritants));
+                let condition = self.allocate(Object::Condition(message, irritants, false));
                 args.clear();
                 args.push(condition);
                 builtin = Builtin::Raise;
@@ -359,7 +378,7 @@ impl Engine {
 
     pub(super) fn raise_runtime_error(&mut self, error: &Error) -> Result<(Frame, usize)> {
         let message = self.allocate(Object::Text(error.to_string()));
-        let condition = self.allocate(Object::Condition(message, Value::Nil));
+        let condition = self.allocate(Object::Condition(message, Value::Nil, false));
         let function = self.dynamic_entry(Builtin::Raise);
         self.replace_with_entry(function, &[condition])
     }
@@ -424,7 +443,7 @@ impl Engine {
     }
 
     fn raised_error(&self, condition: Value) -> Result<Error> {
-        if let Ok(Object::Condition(message, irritants)) = self.object(condition) {
+        if let Ok(Object::Condition(message, irritants, _)) = self.object(condition) {
             let Object::Text(message) = self.object(*message)? else {
                 unreachable!()
             };

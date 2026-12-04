@@ -41,6 +41,19 @@ pub(crate) fn read(source: &str) -> Result<Vec<Datum>> {
     Ok(datums)
 }
 
+pub(crate) fn read_next(source: &str, fold_case: bool) -> Result<(Option<Datum>, usize, bool)> {
+    let mut reader = Reader {
+        rest: source,
+        fold_case,
+    };
+    let datum = if reader.skip(0)? {
+        Some(reader.datum(0)?)
+    } else {
+        None
+    };
+    Ok((datum, source.len() - reader.rest.len(), reader.fold_case))
+}
+
 struct Reader<'a> {
     rest: &'a str,
     fold_case: bool,

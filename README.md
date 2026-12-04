@@ -66,9 +66,16 @@ rest arguments.
 Bytevectors support immutable `#u8` literals, mutable copies, and UTF-8
 conversion. `make-bytevector` fills with zero when the fill byte is omitted.
 
+Text and binary memory ports work with `parameterize` and `call-with-port`.
+Each engine starts with an empty textual input port and independent buffered
+textual output and error ports. Retrieve buffered output with
+`get-output-string` or `get-output-bytevector`. The `(scheme read)` and
+`(scheme write)` libraries provide basic datum I/O, including `display` and
+`write-simple`. File ports and datum labels are pending.
+
 Full R7RS-small conformance remains open. In particular, the runtime needs the
 remaining library declarations and source resolution, standard libraries,
-additional core forms, ports, numeric and
+additional core forms, file ports, numeric and
 reader extensions, and full conformance testing. Exact integers use checked
 64-bit arithmetic. Code and interned symbols remain resident for the life of
 the engine. An optional instruction limit bounds VM dispatches per entry.
@@ -260,7 +267,8 @@ Scheme exception handlers. It reports a group's first reader, compiler, or
 unhandled runtime error and leaves later assertions in that group uncounted.
 The command returns a failing exit status for any incomplete or failing group.
 
-The run after adding bytevectors passed all 236 assertions it reached.
+The run after adding in-memory ports passed all 295 assertions it reached,
+including 59 input and output assertions.
 Seven of 18 groups completed and 11 stopped. The completed groups cover primitive
 expression types, macros, program structure, equivalence predicates, booleans,
 symbols, and bytevectors. The exceptions group passed four assertions and stopped at

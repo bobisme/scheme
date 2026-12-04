@@ -1,5 +1,6 @@
 pub(crate) mod bytevectors;
 pub(crate) mod dynamic;
+pub(crate) mod ports;
 pub(crate) mod records;
 pub(crate) mod typed;
 
@@ -34,6 +35,7 @@ pub enum Value {
     Object(ObjectRef),
     #[doc(hidden)]
     Primitive(Primitive),
+    Eof,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,11 +131,12 @@ pub(crate) enum Object {
     Scope(dynamic::Scope),
     Parameter(dynamic::Parameter),
     Transfer(dynamic::Transfer),
-    Condition(Value, Value),
+    Condition(Value, Value, bool),
     CaseProcedure(Box<[Value]>),
     RecordType,
     Record(ObjectRef, Box<[Value]>),
     Bytevector(Box<[u8]>, bool),
+    Port(Box<ports::Port>),
 }
 
 #[derive(Clone, Copy)]
@@ -177,6 +180,7 @@ pub struct Engine {
     call_cc_entry: Option<Index>,
     call_values_entry: Option<Index>,
     dynamic: dynamic::State,
+    port_parameters: [Option<Value>; 3],
 }
 
 impl Default for Engine {
@@ -208,6 +212,7 @@ impl Engine {
             call_cc_entry: None,
             call_values_entry: None,
             dynamic: dynamic::State::default(),
+            port_parameters: [None; 3],
         }
     }
 
@@ -226,6 +231,7 @@ impl Engine {
         pending.extend(procedures.iter().map(|procedure| procedure.0));
         pending.extend(self.global_values.iter().flatten().copied());
         pending.extend(self.dynamic.current.map(Value::Object));
+        pending.extend(self.port_parameters.iter().flatten().copied());
         pending.extend(self.symbols.values().copied());
         pending.extend(
             self.functions
@@ -272,7 +278,7 @@ impl Engine {
                 Object::Scope(scope) => scope.trace(&mut pending),
                 Object::Parameter(parameter) => parameter.trace(&mut pending),
                 Object::Transfer(transfer) => transfer.trace(&mut pending),
-                Object::Condition(message, irritants) => pending.extend([*message, *irritants]),
+                Object::Condition(message, irritants, _) => pending.extend([*message, *irritants]),
                 Object::Record(kind, fields) => {
                     pending.push(Value::Object(*kind));
                     pending.extend(fields);
@@ -426,6 +432,7 @@ impl Engine {
                 self.run(function, slots, None)
             }
             Callee::Primitive(p) => primitives::apply(self, p, inputs),
+            Callee::Port(p) => self.port_call(p, inputs).map_err(|(error, _)| error),
             Callee::Builtin(builtin) => {
                 let mut args = inputs.to_vec();
                 let function = self.prepare_builtin(builtin, &mut args)?;
@@ -616,32 +623,48 @@ impl Engine {
 
     /// Format a Scheme value using readable datum syntax where available.
     pub fn write(&self, value: Value) -> Result<String> {
+        self.format_datum(value, false)
+    }
+
+    fn format_datum(&self, value: Value, display: bool) -> Result<String> {
         let mut output = String::new();
-        self.write_into(value, &mut output, 0)?;
+        self.write_into(value, &mut output, 0, display)?;
         Ok(output)
     }
 
-    fn write_into(&self, value: Value, out: &mut String, depth: usize) -> Result<()> {
+    fn write_into(
+        &self,
+        value: Value,
+        out: &mut String,
+        depth: usize,
+        display: bool,
+    ) -> Result<()> {
         use std::fmt::Write;
         if depth >= 192 {
             return Err(Error::new("datum nesting limit or cycle"));
         }
         match value {
             Value::Integer(n) => write!(out, "{n}").unwrap(),
+            Value::Float(n) if n.is_nan() => out.push_str("+nan.0"),
+            Value::Float(n) if n == f64::INFINITY => out.push_str("+inf.0"),
+            Value::Float(n) if n == f64::NEG_INFINITY => out.push_str("-inf.0"),
             Value::Float(n) => write!(out, "{n:?}").unwrap(),
             Value::Boolean(b) => out.push_str(if b { "#t" } else { "#f" }),
+            Value::Character(c) if display => out.push(c),
             Value::Character(c) => match c {
                 ' ' => out.push_str("#\\space"),
                 '\n' => out.push_str("#\\newline"),
+                c if c.is_control() => write!(out, "#\\x{:x}", u32::from(c)).unwrap(),
                 _ => write!(out, "#\\{c}").unwrap(),
             },
             Value::Nil => out.push_str("()"),
             Value::Unspecified => out.push_str("#<unspecified>"),
+            Value::Eof => out.push_str("#<eof>"),
             Value::Primitive(_) => out.push_str("#<procedure>"),
             Value::Object(_) => {
                 if let Ok((car, cdr)) = self.pair(value) {
                     out.push('(');
-                    self.write_into(car, out, depth + 1)?;
+                    self.write_into(car, out, depth + 1, display)?;
                     let mut rest = cdr;
                     let mut seen = std::collections::HashSet::new();
                     while rest != Value::Nil {
@@ -652,12 +675,12 @@ impl Engine {
                                 return Err(Error::new("cannot write a cyclic list"));
                             }
                             out.push(' ');
-                            self.write_into(car, out, depth + 1)?;
+                            self.write_into(car, out, depth + 1, display)?;
                             rest = cdr;
                             continue;
                         }
                         out.push_str(" . ");
-                        self.write_into(rest, out, depth + 1)?;
+                        self.write_into(rest, out, depth + 1, display)?;
                         break;
                     }
                     out.push(')');
@@ -670,11 +693,12 @@ impl Engine {
                             if i != 0 {
                                 out.push(' ');
                             }
-                            self.write_into(*value, out, depth + 1)?;
+                            self.write_into(*value, out, depth + 1, display)?;
                         }
                         out.push(')');
                     }
-                    Object::Text(s) => write!(out, "{s:?}").unwrap(),
+                    Object::Text(s) if display => out.push_str(s),
+                    Object::Text(s) => ports::write_escaped(out, s, '"'),
                     Object::Bytevector(bytes, _) => {
                         out.push_str("#u8(");
                         for (i, byte) in bytes.iter().enumerate() {
@@ -685,11 +709,13 @@ impl Engine {
                         }
                         out.push(')');
                     }
-                    Object::Symbol(s) => out.push_str(s),
+                    Object::Symbol(s) if display => out.push_str(s),
+                    Object::Symbol(s) => ports::write_symbol(out, s),
                     Object::Values(_) => out.push_str("#<multiple values>"),
                     Object::Condition(..) => out.push_str("#<error-object>"),
                     Object::RecordType => out.push_str("#<record-type>"),
                     Object::Record(..) => out.push_str("#<record>"),
+                    Object::Port(_) => out.push_str("#<port>"),
                     _ => out.push_str("#<procedure>"),
                 }
             }
@@ -831,6 +857,9 @@ impl Engine {
 
     fn callee(&self, value: Value, arity: usize) -> Result<Callee> {
         if let Value::Primitive(p) = value {
+            if ports::is_port_operation(p) {
+                return Ok(Callee::Port(p));
+            }
             return Ok(Builtin::find(p).map_or(Callee::Primitive(p), Callee::Builtin));
         }
         let index = self
@@ -1442,7 +1471,7 @@ impl Engine {
                     };
                     let mut callee = self.callee(self.registers[at(callee)], inputs.len())?;
                     let mut applied = Vec::new();
-                    loop {
+                    let port_value = loop {
                         match callee {
                             Callee::Primitive(Primitive::Apply) => {
                                 let (target, expanded) = self.expand_apply(inputs)?;
@@ -1456,80 +1485,107 @@ impl Engine {
                                 callee = self.callee(*target, 1)?;
                                 applied = vec![self.continuation(frame, dest)];
                             }
-                            _ => break,
+                            Callee::Port(p) => {
+                                args.clear();
+                                args.extend_from_slice(inputs);
+                                inputs = &[];
+                                match self.port_call(p, &args) {
+                                    Ok(value) => break Some(value),
+                                    Err((error, read)) => {
+                                        let message =
+                                            self.allocate(Object::Text(error.to_string()));
+                                        let condition = self.allocate(Object::Condition(
+                                            message,
+                                            Value::Nil,
+                                            read,
+                                        ));
+                                        applied = vec![condition];
+                                        callee = Callee::Builtin(Builtin::Raise);
+                                    }
+                                }
+                            }
+                            _ => break None,
                         }
                         inputs = &applied;
-                    }
-                    let value = match callee {
-                        Callee::Scheme(function, _)
-                            if self.instruction_limit.is_none()
-                                && self.functions[function as usize].scalar =>
-                        {
-                            self.call_scalar(function, inputs)?
-                        }
-                        Callee::Scheme(..)
-                        | Callee::Primitive(Primitive::CallWithValues)
-                        | Callee::Builtin(_) => {
-                            args.clear();
-                            args.extend_from_slice(inputs);
-                            let (function, object) = match callee {
-                                Callee::Scheme(function, object) => (function, Some(object)),
-                                Callee::Builtin(builtin) => {
-                                    (self.prepare_builtin(builtin, &mut args)?, None)
-                                }
-                                _ => (self.call_values_function(), None),
-                            };
-                            let (base, return_to) = if let Some(out) = dest {
-                                self.frames.push(frame);
-                                (base + slots, out)
-                            } else {
-                                self.registers.truncate(base);
-                                (base, frame.return_to)
-                            };
-                            slots = self.initialize(function, &args, base)?;
-                            if let Some(object) = object {
-                                self.copy_captures(function, object, base);
+                    };
+                    let value = if let Some(value) = port_value {
+                        value
+                    } else {
+                        match callee {
+                            Callee::Scheme(function, _)
+                                if self.instruction_limit.is_none()
+                                    && self.functions[function as usize].scalar =>
+                            {
+                                self.call_scalar(function, inputs)?
                             }
-                            frame = Frame {
-                                function,
-                                closure: object.map(|index| self.closure_reference(index)),
-                                ip: 0,
-                                base,
-                                return_to,
-                            };
-                            continue;
-                        }
-                        Callee::Host(index) => {
-                            args.clear();
-                            args.extend_from_slice(inputs);
-                            self.heap_escaped = true;
-                            let Object::Host(host) = &self.objects[index as usize] else {
-                                unreachable!()
-                            };
-                            host(&args)?
-                        }
-                        Callee::HostI32(host) => invoke_i32(host, inputs)?,
-                        Callee::Primitive(p) => {
-                            args.clear();
-                            args.extend_from_slice(inputs);
-                            primitives::apply(self, p, &args)?
-                        }
-                        Callee::Continuation(object) => {
-                            args.clear();
-                            args.extend_from_slice(inputs);
-                            let value = self.pack_values(&args);
-                            if self.same_context(object) {
-                                let Some(restored) = self.restore_value(object, value) else {
-                                    return Ok(value);
+                            Callee::Scheme(..)
+                            | Callee::Primitive(Primitive::CallWithValues)
+                            | Callee::Builtin(_) => {
+                                args.clear();
+                                args.extend_from_slice(inputs);
+                                let (function, object) = match callee {
+                                    Callee::Scheme(function, object) => (function, Some(object)),
+                                    Callee::Builtin(builtin) => {
+                                        (self.prepare_builtin(builtin, &mut args)?, None)
+                                    }
+                                    _ => (self.call_values_function(), None),
                                 };
-                                frame = restored;
-                                slots = usize::from(self.functions[frame.function as usize].slots);
-                            } else {
-                                (frame, slots) = self.start_transfer(Some(object), value)?;
+                                let (base, return_to) = if let Some(out) = dest {
+                                    self.frames.push(frame);
+                                    (base + slots, out)
+                                } else {
+                                    self.registers.truncate(base);
+                                    (base, frame.return_to)
+                                };
+                                slots = self.initialize(function, &args, base)?;
+                                if let Some(object) = object {
+                                    self.copy_captures(function, object, base);
+                                }
+                                frame = Frame {
+                                    function,
+                                    closure: object.map(|index| self.closure_reference(index)),
+                                    ip: 0,
+                                    base,
+                                    return_to,
+                                };
+                                continue;
                             }
-                            continue;
+                            Callee::Host(index) => {
+                                args.clear();
+                                args.extend_from_slice(inputs);
+                                self.heap_escaped = true;
+                                let Object::Host(host) = &self.objects[index as usize] else {
+                                    unreachable!()
+                                };
+                                host(&args)?
+                            }
+                            Callee::HostI32(host) => invoke_i32(host, inputs)?,
+                            Callee::Primitive(p) => {
+                                args.clear();
+                                args.extend_from_slice(inputs);
+                                primitives::apply(self, p, &args)?
+                            }
+                            Callee::Continuation(object) => {
+                                args.clear();
+                                args.extend_from_slice(inputs);
+                                let value = self.pack_values(&args);
+                                if self.same_context(object) {
+                                    let Some(restored) = self.restore_value(object, value) else {
+                                        return Ok(value);
+                                    };
+                                    frame = restored;
+                                    slots =
+                                        usize::from(self.functions[frame.function as usize].slots);
+                                } else {
+                                    (frame, slots) = self.start_transfer(Some(object), value)?;
+                                }
+                                continue;
+                            }
+                            Callee::Parameter(parameter) => {
+                                self.read_parameter(parameter, inputs)?
+                            }
+                            Callee::Port(_) => unreachable!(),
                         }
-                        Callee::Parameter(parameter) => self.read_parameter(parameter, inputs)?,
                     };
                     drop(applied);
                     if let Some(out) = dest {
@@ -1556,6 +1612,7 @@ enum Callee {
     Host(Index),
     HostI32(fn(i32, i32) -> i32),
     Primitive(Primitive),
+    Port(Primitive),
     Builtin(Builtin),
     Continuation(ObjectRef),
     Parameter(Index),
