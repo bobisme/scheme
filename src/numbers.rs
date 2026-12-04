@@ -537,7 +537,7 @@ pub(crate) fn apply(vm: &mut Engine, primitive: Primitive, args: &[Value]) -> Re
         (Gcd | Lcm, _) => gcd_or_lcm(args, primitive == Lcm)?,
         (NumberToString, [value, optional @ ..]) => {
             let text = format_number(vm, *value, radix(optional)?)?;
-            vm.allocate(super::vm::Object::Text(text))
+            vm.allocate(super::vm::Object::Text(text, true))
         }
         (StringToNumber, [value, optional @ ..]) => {
             parse(text(vm, *value)?, radix(optional)?).map_or(Value::Boolean(false), |n| n.value())

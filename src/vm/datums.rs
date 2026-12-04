@@ -57,7 +57,7 @@ impl Builder<'_> {
             Datum::Float(n) => Value::Float(*n),
             Datum::Bool(b) => Value::Boolean(*b),
             Datum::Char(c) => Value::Character(*c),
-            Datum::Text(s) => self.engine.allocate(Object::Text(s.clone())),
+            Datum::Text(s) => self.engine.allocate(Object::Text(s.clone(), mutable)),
             Datum::Name(name) => self.engine.symbol(spelling(name)),
             Datum::List(values, tail) => {
                 let mut result = if let Some(tail) = tail {

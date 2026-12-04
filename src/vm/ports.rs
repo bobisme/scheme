@@ -206,7 +206,7 @@ impl Engine {
                 };
                 let value = remainder[..length].to_owned();
                 input.position += length + ending;
-                Ok(self.allocate(Object::Text(value)))
+                Ok(self.allocate(Object::Text(value, true)))
             }
             _ => unreachable!(),
         }
@@ -309,7 +309,7 @@ impl Engine {
         }
         let range = optional.get(1..).unwrap_or_default();
         match (primitive, source, &mut port.buffer) {
-            (Primitive::WriteString, Object::Text(source), Buffer::TextOutput(output)) => {
+            (Primitive::WriteString, Object::Text(source, _), Buffer::TextOutput(output)) => {
                 output.push_str(bytevectors::string_slice(source, range)?);
             }
             (
@@ -382,7 +382,7 @@ impl Engine {
                 let Buffer::TextOutput(data) = &self.port(*port)?.buffer else {
                     return Err(Error::new("expected a string output port").into());
                 };
-                self.allocate(Object::Text(data.clone()))
+                self.allocate(Object::Text(data.clone(), true))
             }
             (GetOutputBytevector, [port]) => {
                 let Buffer::BinaryOutput(data) = &self.port(*port)?.buffer else {

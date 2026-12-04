@@ -4,6 +4,7 @@ pub(crate) mod dynamic;
 mod lists;
 pub(crate) mod ports;
 pub(crate) mod records;
+pub(crate) mod sequences;
 pub(crate) mod typed;
 mod writer;
 
@@ -134,7 +135,7 @@ pub(crate) enum Object {
     Vacant,
     Pair(Value, Value, bool),
     Vector(Vec<Value>, bool),
-    Text(String),
+    Text(String, bool),
     Symbol(String),
     Closure(Index, Box<[Value]>),
     Host(Box<Host>),
@@ -1436,7 +1437,7 @@ impl Engine {
                                     Ok(value) => break Some(value),
                                     Err((error, read)) => {
                                         let message =
-                                            self.allocate(Object::Text(error.to_string()));
+                                            self.allocate(Object::Text(error.to_string(), false));
                                         let condition = self.allocate(Object::Condition(
                                             message,
                                             Value::Nil,

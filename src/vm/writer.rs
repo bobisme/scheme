@@ -159,8 +159,8 @@ impl Writer<'_> {
                         }
                         self.output.push(')');
                     }
-                    Object::Text(s) if display => out.push_str(s),
-                    Object::Text(s) => ports::write_escaped(out, s, '"'),
+                    Object::Text(s, _) if display => out.push_str(s),
+                    Object::Text(s, _) => ports::write_escaped(out, s, '"'),
                     Object::Bytevector(bytes, _) => {
                         out.push_str("#u8(");
                         for (i, byte) in bytes.iter().enumerate() {

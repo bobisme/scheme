@@ -17,7 +17,7 @@ pub(super) fn bytes(vm: &Engine, value: Value) -> Result<&[u8]> {
     }
 }
 
-fn offsets(args: &[Value]) -> Result<(usize, Option<usize>)> {
+pub(super) fn offsets(args: &[Value]) -> Result<(usize, Option<usize>)> {
     Ok((
         args.first().copied().map(index).transpose()?.unwrap_or(0),
         args.get(1).copied().map(index).transpose()?,
@@ -149,7 +149,7 @@ pub(crate) fn apply(vm: &mut Engine, p: Primitive, args: &[Value]) -> Result<Val
             let data = bytes(vm, *value)?;
             let string = str::from_utf8(&data[byte_range(data.len(), range)?])
                 .map_err(|_| Error::new("invalid UTF-8"))?;
-            return Ok(vm.allocate(Object::Text(string.to_owned())));
+            return Ok(vm.allocate(Object::Text(string.to_owned(), true)));
         }
         (StringToUtf8, [value, range @ ..]) if range.len() <= 2 => {
             string_slice(text(vm, *value)?, range)?.as_bytes().into()
@@ -160,6 +160,10 @@ pub(crate) fn apply(vm: &mut Engine, p: Primitive, args: &[Value]) -> Result<Val
 }
 
 pub(super) fn string_slice<'a>(string: &'a str, range: &[Value]) -> Result<&'a str> {
+    Ok(&string[string_range(string, range)?])
+}
+
+pub(super) fn string_range(string: &str, range: &[Value]) -> Result<Range<usize>> {
     let (start, end) = offsets(range)?;
     let first = if start == 0 {
         0
@@ -175,5 +179,5 @@ pub(super) fn string_slice<'a>(string: &'a str, range: &[Value]) -> Result<&'a s
     } else {
         tail.len()
     };
-    Ok(&tail[..last])
+    Ok(first..first + last)
 }

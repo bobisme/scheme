@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use crate::{
     Error, Result, numbers,
-    vm::{Engine, Object, Value, bytevectors},
+    vm::{Engine, Object, Value, bytevectors, sequences},
 };
 
 macro_rules! primitives {
@@ -97,6 +97,14 @@ primitives! {
     Gcd => "gcd", Lcm => "lcm", FloorDiv => "floor/", TruncateDiv => "truncate/",
     NumberToString => "number->string", StringToNumber => "string->number",
     Features => "features",
+    MakeString => "make-string", StringSet => "string-set!",
+    Substring => "substring", StringCopy => "string-copy", StringCopyInto => "string-copy!",
+    StringFill => "string-fill!", StringToList => "string->list", ListToString => "list->string",
+    StringToVector => "string->vector", VectorToString => "vector->string",
+    VectorCopy => "vector-copy", VectorCopyInto => "vector-copy!",
+    VectorFill => "vector-fill!", VectorAppend => "vector-append",
+    Map => "map", ForEach => "for-each", StringMap => "string-map", StringForEach => "string-for-each",
+    VectorMap => "vector-map", VectorForEach => "vector-for-each",
 }
 
 pub(crate) fn arity() -> Error {
@@ -147,6 +155,9 @@ fn extended(vm: &mut Engine, primitive: Primitive, args: &[Value]) -> Result<Val
         operation if numbers::is_operation(operation) => {
             return numbers::apply(vm, operation, args);
         }
+        operation if sequences::is_operation(operation) => {
+            return sequences::apply(vm, operation, args);
+        }
         BooleanEq | SymbolEq | CharEq | StringEq => Ordering::is_eq,
         CharLt | StringLt => Ordering::is_lt,
         CharLe | StringLe => Ordering::is_le,
@@ -160,7 +171,7 @@ fn extended(vm: &mut Engine, primitive: Primitive, args: &[Value]) -> Result<Val
                     _ => Err(Error::new("expected a character")),
                 })
                 .collect::<Result<String>>()?;
-            return Ok(vm.allocate(Object::Text(string)));
+            return Ok(vm.allocate(Object::Text(string, true)));
         }
         _ => return bytevectors::apply(vm, primitive, args),
     };
@@ -315,7 +326,7 @@ pub(crate) fn pair(vm: &Engine, value: Value) -> Result<(Value, Value)> {
     vm.pair(value)
 }
 
-fn vector(vm: &Engine, value: Value) -> Result<&[Value]> {
+pub(crate) fn vector(vm: &Engine, value: Value) -> Result<&[Value]> {
     match vm.object(value)? {
         Object::Vector(values, _) => Ok(values),
         _ => Err(Error::new("expected a vector")),
@@ -324,7 +335,7 @@ fn vector(vm: &Engine, value: Value) -> Result<&[Value]> {
 
 pub(crate) fn text(vm: &Engine, value: Value) -> Result<&str> {
     match vm.object(value)? {
-        Object::Text(text) => Ok(text),
+        Object::Text(text, _) => Ok(text),
         _ => Err(Error::new("expected a string")),
     }
 }
@@ -374,7 +385,7 @@ fn equal(vm: &Engine, a: Value, b: Value) -> Result<Value> {
             (Ok(Object::Vector(a, _)), Ok(Object::Vector(b, _))) if a.len() == b.len() => {
                 pending.extend(a.iter().copied().zip(b.iter().copied()));
             }
-            (Ok(Object::Text(a)), Ok(Object::Text(b))) if a == b => {}
+            (Ok(Object::Text(a, _)), Ok(Object::Text(b, _))) if a == b => {}
             (Ok(Object::Bytevector(a, _)), Ok(Object::Bytevector(b, _))) if a == b => {}
             _ => return Ok(Value::Boolean(false)),
         }
@@ -416,7 +427,7 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
         Boolean => Value::Boolean(matches!(a, Value::Boolean(_))),
         Character => Value::Boolean(matches!(a, Value::Character(_))),
         Symbol => Value::Boolean(matches!(vm.object(a), Ok(Object::Symbol(_)))),
-        Text => Value::Boolean(matches!(vm.object(a), Ok(Object::Text(_)))),
+        Text => Value::Boolean(matches!(vm.object(a), Ok(Object::Text(..)))),
         CharToInteger => match a {
             Value::Character(c) => Value::Integer(i64::from(u32::from(c))),
             _ => return Err(Error::new("expected a character")),
@@ -455,13 +466,13 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
         ListToVector => vm.allocate(Object::Vector(list_parts(vm, a)?, true)),
         Procedure => Value::Boolean(vm.is_callable(a)),
         StringLength => Value::Integer(text(vm, a)?.chars().count() as i64),
-        StringAppend => vm.allocate(Object::Text(text(vm, a)?.to_owned())),
+        StringAppend => vm.allocate(Object::Text(text(vm, a)?.to_owned(), true)),
         StringToSymbol => {
             let name = text(vm, a)?.to_owned();
             vm.symbol(&name)
         }
         SymbolToString => match vm.object(a)? {
-            Object::Symbol(s) => vm.allocate(Object::Text(s.clone())),
+            Object::Symbol(s) => vm.allocate(Object::Text(s.clone(), false)),
             _ => return Err(Error::new("expected a symbol")),
         },
         Append => a,
@@ -517,7 +528,7 @@ pub(crate) fn binary(vm: &mut Engine, p: Primitive, a: Value, b: Value) -> Resul
         StringAppend => {
             let mut result = text(vm, a)?.to_owned();
             result.push_str(text(vm, b)?);
-            vm.allocate(Object::Text(result))
+            vm.allocate(Object::Text(result, true))
         }
         Eq | Eqv => Value::Boolean(numbers::eqv(a, b)),
         Equal => return equal(vm, a, b),
@@ -593,7 +604,7 @@ pub(crate) fn apply(vm: &mut Engine, p: Primitive, args: &[Value]) -> Result<Val
             for &arg in args {
                 joined.push_str(text(vm, arg)?);
             }
-            Ok(vm.allocate(Object::Text(joined)))
+            Ok(vm.allocate(Object::Text(joined, true)))
         }
         _ => extended(vm, p, args),
     }

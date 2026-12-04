@@ -1,6 +1,8 @@
 use super::{Engine, Frame, Function, Index, Object, ObjectRef, Op, Reg, Value};
 use crate::{Error, Result, primitives::Primitive};
 
+use super::sequences::{self, SequenceKind};
+
 pub(super) type Cursor = Option<ObjectRef>;
 
 #[derive(Default)]
@@ -78,6 +80,8 @@ pub(crate) enum Instruction {
     Transfer,
     FinishStep,
     AdvanceList(Reg, Reg),
+    SequenceNext(SequenceKind, Reg, Reg, Reg, Reg),
+    SequenceResult(SequenceKind, Reg, Reg),
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +100,12 @@ pub(crate) enum Builtin {
     Assoc,
     Assq,
     Assv,
+    ListMap,
+    ListForEach,
+    StringMap,
+    StringForEach,
+    VectorMap,
+    VectorForEach,
     Transfer,
 }
 
@@ -116,6 +126,24 @@ impl Builtin {
             Primitive::Assoc => Self::Assoc,
             Primitive::Assq => Self::Assq,
             Primitive::Assv => Self::Assv,
+            Primitive::Map => Self::ListMap,
+            Primitive::ForEach => Self::ListForEach,
+            Primitive::StringMap => Self::StringMap,
+            Primitive::StringForEach => Self::StringForEach,
+            Primitive::VectorMap => Self::VectorMap,
+            Primitive::VectorForEach => Self::VectorForEach,
+            _ => return None,
+        })
+    }
+
+    fn sequence(self) -> Option<(SequenceKind, bool)> {
+        Some(match self {
+            Self::ListMap => (SequenceKind::List, true),
+            Self::ListForEach => (SequenceKind::List, false),
+            Self::StringMap => (SequenceKind::String, true),
+            Self::StringForEach => (SequenceKind::String, false),
+            Self::VectorMap => (SequenceKind::Vector, true),
+            Self::VectorForEach => (SequenceKind::Vector, false),
             _ => return None,
         })
     }
@@ -217,6 +245,10 @@ impl Builtin {
                 unreachable!("rewritten to member or assoc")
             }
             Self::Error => unreachable!("error is rewritten to raise"),
+            sequence => {
+                let (kind, collect) = sequence.sequence().expect("sequence builtin");
+                return sequences::iterator_function(kind, collect);
+            }
         };
         Function {
             code,
@@ -252,6 +284,10 @@ impl Engine {
         mut builtin: Builtin,
         args: &mut Vec<Value>,
     ) -> Result<Index> {
+        if let Some((kind, _)) = builtin.sequence() {
+            self.prepare_sequence(kind, args)?;
+            return Ok(self.dynamic_entry(builtin));
+        }
         match builtin {
             Builtin::Wind if args.len() == 3 => {
                 for &thunk in args.iter() {
@@ -301,7 +337,7 @@ impl Engine {
                 let Some((&message, irritants)) = args.split_first() else {
                     return Err(Error::new("error expects a message"));
                 };
-                if !matches!(self.object(message), Ok(Object::Text(_))) {
+                if !matches!(self.object(message), Ok(Object::Text(..))) {
                     return Err(Error::new("expected an error message string"));
                 }
                 let irritants = self.list(irritants.iter().copied());
@@ -419,7 +455,7 @@ impl Engine {
     }
 
     pub(super) fn raise_runtime_error(&mut self, error: &Error) -> Result<(Frame, usize)> {
-        let message = self.allocate(Object::Text(error.to_string()));
+        let message = self.allocate(Object::Text(error.to_string(), false));
         let condition = self.allocate(Object::Condition(message, Value::Nil, false));
         let function = self.dynamic_entry(Builtin::Raise);
         self.replace_with_entry(function, &[condition])
@@ -486,7 +522,7 @@ impl Engine {
 
     fn raised_error(&self, condition: Value) -> Result<Error> {
         if let Ok(Object::Condition(message, irritants, _)) = self.object(condition) {
-            let Object::Text(message) = self.object(*message)? else {
+            let Object::Text(message, _) = self.object(*message)? else {
                 unreachable!()
             };
             if *irritants == Value::Nil {
@@ -566,6 +602,22 @@ impl Engine {
                 let (_, next) = self.pair(self.registers[cursor])?;
                 self.registers[fast] = self.list_fast_cursor(next, self.registers[fast])?;
                 self.registers[cursor] = next;
+            }
+            Instruction::SequenceNext(kind, inputs, limit, position, arguments) => {
+                let index = self.registers[at(position)].as_integer()?;
+                if index == self.registers[at(limit)].as_integer()? {
+                    self.registers[at(arguments)] = Value::Boolean(false);
+                } else {
+                    let (next, args) =
+                        self.sequence_arguments(kind, self.registers[at(inputs)], index as usize)?;
+                    self.registers[at(inputs)] = next;
+                    self.registers[at(arguments)] = args;
+                    self.registers[at(position)] = Value::Integer(index + 1);
+                }
+            }
+            Instruction::SequenceResult(kind, output, reversed) => {
+                self.registers[at(output)] =
+                    self.sequence_result(kind, self.registers[at(reversed)])?;
             }
         }
         Ok(Effect::Continue)
