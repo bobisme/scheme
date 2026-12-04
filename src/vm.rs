@@ -1,3 +1,4 @@
+pub(crate) mod bytevectors;
 pub(crate) mod dynamic;
 pub(crate) mod records;
 pub(crate) mod typed;
@@ -132,6 +133,7 @@ pub(crate) enum Object {
     CaseProcedure(Box<[Value]>),
     RecordType,
     Record(ObjectRef, Box<[Value]>),
+    Bytevector(Box<[u8]>, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -673,6 +675,16 @@ impl Engine {
                         out.push(')');
                     }
                     Object::Text(s) => write!(out, "{s:?}").unwrap(),
+                    Object::Bytevector(bytes, _) => {
+                        out.push_str("#u8(");
+                        for (i, byte) in bytes.iter().enumerate() {
+                            if i != 0 {
+                                out.push(' ');
+                            }
+                            write!(out, "{byte}").unwrap();
+                        }
+                        out.push(')');
+                    }
                     Object::Symbol(s) => out.push_str(s),
                     Object::Values(_) => out.push_str("#<multiple values>"),
                     Object::Condition(..) => out.push_str("#<error-object>"),

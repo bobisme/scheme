@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use crate::{
     Error, Result,
-    vm::{Engine, Object, Value},
+    vm::{Engine, Object, Value, bytevectors},
 };
 
 macro_rules! primitives {
@@ -61,9 +61,14 @@ primitives! {
     CharGt => "char>?", CharGe => "char>=?",
     StringEq => "string=?", StringLt => "string<?", StringLe => "string<=?",
     StringGt => "string>?", StringGe => "string>=?",
+    IsBytevector => "bytevector?", MakeBytevector => "make-bytevector", Bytevector => "bytevector",
+    BytevectorLength => "bytevector-length", BytevectorRef => "bytevector-u8-ref",
+    BytevectorSet => "bytevector-u8-set!", BytevectorCopy => "bytevector-copy",
+    BytevectorCopyInto => "bytevector-copy!", BytevectorAppend => "bytevector-append",
+    Utf8ToString => "utf8->string", StringToUtf8 => "string->utf8",
 }
 
-fn arity() -> Error {
+pub(crate) fn arity() -> Error {
     Error::new("wrong number of arguments")
 }
 
@@ -83,7 +88,7 @@ fn number(value: Value) -> Result<f64> {
     }
 }
 
-fn index(value: Value) -> Result<usize> {
+pub(crate) fn index(value: Value) -> Result<usize> {
     usize::try_from(value.as_integer()?).map_err(|_| Error::new("expected a nonnegative index"))
 }
 
@@ -105,7 +110,7 @@ fn ordered<T: Ord>(
     Ok(Value::Boolean(matches))
 }
 
-fn nonnumeric_order(vm: &Engine, primitive: Primitive, args: &[Value]) -> Result<Value> {
+fn extended(vm: &mut Engine, primitive: Primitive, args: &[Value]) -> Result<Value> {
     use Primitive::*;
     let accept = match primitive {
         BooleanEq | SymbolEq | CharEq | StringEq => Ordering::is_eq,
@@ -113,7 +118,7 @@ fn nonnumeric_order(vm: &Engine, primitive: Primitive, args: &[Value]) -> Result
         CharLe | StringLe => Ordering::is_le,
         CharGt | StringGt => Ordering::is_gt,
         CharGe | StringGe => Ordering::is_ge,
-        _ => return Err(arity()),
+        _ => return bytevectors::apply(vm, primitive, args),
     };
     match primitive {
         BooleanEq => ordered(
@@ -258,7 +263,7 @@ fn vector(vm: &Engine, value: Value) -> Result<&[Value]> {
     }
 }
 
-fn text(vm: &Engine, value: Value) -> Result<&str> {
+pub(crate) fn text(vm: &Engine, value: Value) -> Result<&str> {
     match vm.object(value)? {
         Object::Text(text) => Ok(text),
         _ => Err(Error::new("expected a string")),
@@ -304,6 +309,7 @@ fn equal(vm: &Engine, a: Value, b: Value) -> Result<Value> {
                 pending.extend(a.iter().copied().zip(b.iter().copied()));
             }
             (Ok(Object::Text(a)), Ok(Object::Text(b))) if a == b => {}
+            (Ok(Object::Bytevector(a, _)), Ok(Object::Bytevector(b, _))) if a == b => {}
             _ => return Ok(Value::Boolean(false)),
         }
     }
@@ -397,7 +403,7 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
                 *irritants
             }
         }
-        _ => return Err(arity()),
+        _ => return extended(vm, p, &[a]),
     })
 }
 
@@ -453,7 +459,7 @@ pub(crate) fn binary(vm: &mut Engine, p: Primitive, a: Value, b: Value) -> Resul
                 .into_iter()
                 .rfold(b, |tail, value| vm.cons(value, tail))
         }
-        _ => return nonnumeric_order(vm, p, &[a, b]),
+        _ => return extended(vm, p, &[a, b]),
     })
 }
 
@@ -517,6 +523,6 @@ pub(crate) fn apply(vm: &mut Engine, p: Primitive, args: &[Value]) -> Result<Val
             }
             Ok(vm.allocate(Object::Text(joined)))
         }
-        _ => nonnumeric_order(vm, p, args),
+        _ => extended(vm, p, args),
     }
 }

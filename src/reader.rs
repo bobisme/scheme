@@ -10,6 +10,7 @@ pub(crate) enum Datum {
     Text(String),
     List(Vec<Datum>, Option<Box<Datum>>),
     Vector(Vec<Datum>),
+    Bytevector(Box<[u8]>),
 }
 
 impl Datum {
@@ -124,6 +125,9 @@ impl Reader<'_> {
         }
         if self.eat("#(") {
             return self.list(depth, true);
+        }
+        if self.eat("#u8(") {
+            return self.bytevector(depth);
         }
         if self.eat("\"") {
             return Ok(Datum::Text(self.escaped('"')?));
@@ -240,6 +244,20 @@ impl Reader<'_> {
             items.push(self.datum(depth + 1)?);
         }
         Err(Error::new("unterminated list"))
+    }
+
+    fn bytevector(&mut self, depth: usize) -> Result<Datum> {
+        let mut bytes = Vec::new();
+        while self.skip(depth)? {
+            if self.eat(")") {
+                return Ok(Datum::Bytevector(bytes.into_boxed_slice()));
+            }
+            let Datum::Int(value) = self.datum(depth + 1)? else {
+                return Err(Error::new("bytevector literal expects exact bytes"));
+            };
+            bytes.push(u8::try_from(value).map_err(|_| Error::new("byte out of range"))?);
+        }
+        Err(Error::new("unterminated bytevector"))
     }
 
     fn token(&mut self) -> &str {

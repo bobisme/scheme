@@ -516,6 +516,9 @@ impl Compiler<'_> {
                 let values = values.iter().map(|value| self.literal(value)).collect();
                 self.vm.allocate(Object::Vector(values, false))
             }
+            Datum::Bytevector(values) => {
+                self.vm.allocate(Object::Bytevector(values.clone(), false))
+            }
         }
     }
 
