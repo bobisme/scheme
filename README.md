@@ -154,6 +154,18 @@ separately. Heap snapshots count occupied object slots, packed words, and
 reserved backing storage for the heap slots. Reserved storage excludes object
 payloads, bytecode, and host allocations.
 
+On a Ryzen Threadripper 9970X pinned to CPU 26, three paired runs at each
+length measured the following median results after adding slot reuse.
+
+| Checked calls | Warm ns per call | Warm p95 ns | Reserved slot bytes | Process peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 49,152 | 1,680 | 2,147 | 458,768 | 3,736 KiB |
+| 196,608 | 1,732 | 2,217 | 458,768 | 3,724 KiB |
+
+The equivalent runs before slot reuse reserved 8,593,408 and 33,759,232
+bytes respectively. All runs returned to four occupied objects and zero
+packed words after the final collection.
+
 ### Script-bench comparison
 
 The adapter builds against the adjacent `script-bench` crate. Both backends

@@ -212,6 +212,71 @@ fn collection_preserves_roots_and_rejects_reused_handles() {
 }
 
 #[test]
+fn packed_list_calls_reuse_collected_slots_even_below_persistent_roots() -> scheme::Result<()> {
+    let mut vm = Engine::new();
+    vm.register("observe", |args| Ok(args[0]));
+    vm.eval(
+        "(define (pure n items) (car (cons n items)))
+         (define (escapes n items) (observe (car (cons n items))))",
+    )?;
+    let pure = vm.procedure("pure")?;
+    let escapes = vm.procedure("escapes")?;
+    let stale = vm.cons(Value::Integer(1), Value::Nil);
+    let keeper = vm.cons(Value::Integer(2), Value::Nil);
+    vm.collect(&[keeper], &[pure, escapes]);
+    let occupied = vm.heap_stats().occupied_objects;
+    for value in 0..16 {
+        assert_eq!(vm.call_i32_list(pure, value, &[10])?, i64::from(value));
+        assert_eq!(vm.heap_stats().occupied_objects, occupied);
+    }
+
+    let mut warm_capacity = 0;
+    for group in 0..12 {
+        for item in 0..64 {
+            assert_eq!(vm.call_i32_list(escapes, item, &[10])?, i64::from(item));
+        }
+        vm.collect(&[keeper], &[pure, escapes]);
+        let stats = vm.heap_stats();
+        assert_eq!(stats.occupied_objects, occupied);
+        assert_eq!(stats.packed_words, 0);
+        if group == 0 {
+            warm_capacity = stats.reserved_slot_bytes;
+        } else {
+            assert_eq!(stats.reserved_slot_bytes, warm_capacity);
+        }
+    }
+    assert_eq!(vm.write(keeper)?, "(2)");
+    assert!(vm.write(stale).is_err());
+    Ok(())
+}
+
+#[test]
+fn host_values_allocated_in_a_reused_slot_survive_escaping_calls() -> scheme::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    let mut vm = Engine::new();
+    let saved = Arc::new(Mutex::new(Value::Nil));
+    let retained = Arc::clone(&saved);
+    vm.register("keep", move |args| {
+        *retained.lock().unwrap() = args[0];
+        Ok(Value::Integer(0))
+    });
+    vm.eval("(define (entry n items) (keep (cons n items)))")?;
+    let entry = vm.procedure("entry")?;
+    let expired = vm.cons(Value::Integer(99), Value::Nil);
+    vm.collect(&[], &[entry]);
+
+    assert_eq!(vm.call_i32_list(entry, 7, &[8, 9])?, 0);
+    let escaped = *saved.lock().unwrap();
+    vm.collect(&[escaped], &[entry]);
+    assert_eq!(vm.write(escaped)?, "(7 8 9)");
+    assert!(vm.write(expired).is_err());
+    vm.collect(&[], &[entry]);
+    assert!(vm.write(escaped).is_err());
+    Ok(())
+}
+
+#[test]
 fn modular_folds_agree_with_instruction_limited_execution() {
     let mut vm = Engine::new();
     for (a, b) in [

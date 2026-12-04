@@ -46,11 +46,7 @@ pub(super) fn search_function(association: bool) -> Function {
 
 impl Engine {
     pub(crate) fn make_list(&mut self, count: usize, fill: Value) -> Result<Value> {
-        let additional = if self.temporary.is_some() {
-            count
-        } else {
-            count.saturating_sub(self.free_objects.len())
-        };
+        let additional = count.saturating_sub(self.free_objects.len());
         let too_large = || Error::new("list too large");
         let end = self
             .objects

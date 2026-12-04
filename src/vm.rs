@@ -191,6 +191,7 @@ pub struct Engine {
     frames: Vec<Frame>,
     instruction_limit: Option<u64>,
     temporary: Option<(usize, usize)>,
+    temporary_reused: Vec<Index>,
     heap_escaped: bool,
     call_cc_entry: Option<Index>,
     call_values_entry: Option<Index>,
@@ -223,6 +224,7 @@ impl Engine {
             frames: Vec::new(),
             instruction_limit: None,
             temporary: None,
+            temporary_reused: Vec::new(),
             heap_escaped: false,
             call_cc_entry: None,
             call_values_entry: None,
@@ -248,6 +250,7 @@ impl Engine {
             reserved_slot_bytes: self.objects.capacity() * std::mem::size_of::<Object>()
                 + self.generations.capacity() * std::mem::size_of::<u32>()
                 + self.free_objects.capacity() * std::mem::size_of::<Index>()
+                + self.temporary_reused.capacity() * std::mem::size_of::<Index>()
                 + self.packed.capacity() * std::mem::size_of::<i64>(),
         }
     }
@@ -568,6 +571,12 @@ impl Engine {
             self.packed.truncate(start.1);
             self.packed_overrides
                 .retain(|&index, _| (index as usize) < start.1);
+            for index in self.temporary_reused.drain(..).rev() {
+                self.objects[index as usize] = Object::Vacant;
+                self.free_objects.push(index);
+            }
+        } else {
+            self.temporary_reused.clear();
         }
         result
     }
@@ -680,9 +689,12 @@ impl Engine {
     }
 
     pub(crate) fn allocate(&mut self, object: Object) -> Value {
-        if self.temporary.is_none()
-            && let Some(index) = self.free_objects.pop()
-        {
+        if let Some(index) = self.free_objects.pop() {
+            // A non-escaping call can truncate appended slots. Remember reused
+            // slots separately so the same rollback can release them.
+            if self.temporary.is_some() && !self.heap_escaped {
+                self.temporary_reused.push(index);
+            }
             self.objects[index as usize] = object;
             return Value::Object(ObjectRef {
                 owner: self.owner,
