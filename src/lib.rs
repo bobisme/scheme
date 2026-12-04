@@ -3,6 +3,7 @@
 //! An embeddable Scheme bytecode runtime.
 
 mod compiler;
+mod libraries;
 mod macros;
 pub mod native;
 mod primitives;

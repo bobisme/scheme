@@ -1,5 +1,6 @@
 pub(crate) mod typed;
 
+use crate::libraries::{Binding, Entry, Libraries, TOP_LEVEL};
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicU32, Ordering},
@@ -133,8 +134,7 @@ static NEXT_OWNER: AtomicU32 = AtomicU32::new(1);
 pub struct Engine {
     owner: u32,
     pub(crate) functions: Vec<Function>,
-    pub(crate) globals: HashMap<String, Index>,
-    pub(crate) macros: HashMap<String, std::sync::Arc<crate::macros::Transformer>>,
+    pub(crate) libraries: Libraries,
     pub(crate) syntax_mark: u64,
     global_values: Vec<Option<Value>>,
     symbols: HashMap<String, Value>,
@@ -164,8 +164,7 @@ impl Engine {
         Self {
             owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
             functions: Vec::new(),
-            globals: HashMap::new(),
-            macros: HashMap::new(),
+            libraries: Libraries::default(),
             syntax_mark: 0,
             global_values: Vec::new(),
             symbols: HashMap::new(),
@@ -257,9 +256,23 @@ impl Engine {
     /// Read, compile, and evaluate source in the top-level environment.
     pub fn eval(&mut self, source: &str) -> Result<Value> {
         let datums = reader::read(source)?;
-        let function = compiler::compile(self, &datums)?;
+        let mut fuel = self.instruction_limit.unwrap_or(u64::MAX);
+        let body = if let Some(reader::Datum::List(form, None)) = datums.first()
+            && matches!(
+                form.first().and_then(reader::Datum::name),
+                Some("import" | "define-library")
+            ) {
+            self.prepare_program(&datums, &mut fuel)?
+        } else {
+            &datums
+        };
+        let function = compiler::compile(self, body, TOP_LEVEL)?;
+        self.eval_compiled(function, &mut fuel)
+    }
+
+    pub(crate) fn eval_compiled(&mut self, function: Index, fuel: &mut u64) -> Result<Value> {
         let slots = self.initialize(function, &[], 0)?;
-        self.run(function, slots, None)
+        self.run_with_fuel(function, slots, None, fuel)
     }
 
     /// Install a host function accepting Scheme values.
@@ -269,21 +282,28 @@ impl Engine {
         host: impl Fn(&[Value]) -> Result<Value> + Send + Sync + 'static,
     ) {
         let value = self.allocate(Object::Host(Box::new(host)));
-        let index = self.global_slot(name);
+        let index = self.host_slot(name);
         self.global_values[index as usize] = Some(value);
     }
 
     /// Install a fixed-arity host function taking and returning 32-bit integers.
     pub fn register_i32(&mut self, name: &str, host: fn(i32, i32) -> i32) {
         let value = self.allocate(Object::HostI32(host));
-        let index = self.global_slot(name);
+        let index = self.host_slot(name);
         self.global_values[index as usize] = Some(value);
     }
 
     /// Resolve a callable binding once for subsequent calls.
     pub fn procedure(&self, name: &str) -> Result<Procedure> {
-        let value = match self.globals.get(name) {
-            Some(&index) => self.global(index)?,
+        let value = match self
+            .libraries
+            .environment(TOP_LEVEL)
+            .get(name)
+            .map(|entry| entry.binding)
+        {
+            Some(Binding::Variable(index)) => self.global(index)?,
+            Some(Binding::Primitive(primitive)) => Value::Primitive(primitive),
+            Some(_) => return Err(Error::new("expected a procedure")),
             None => Primitive::find(name)
                 .map(Value::Primitive)
                 .ok_or_else(|| Error::new(format!("unbound procedure: {name}")))?,
@@ -600,14 +620,24 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn global_slot(&mut self, name: &str) -> Index {
-        if let Some(&slot) = self.globals.get(name) {
-            return slot;
-        }
+    pub(crate) fn allocate_global(&mut self, value: Option<Value>) -> Index {
         let slot = self.global_values.len() as Index;
-        self.globals.insert(name.to_owned(), slot);
-        self.global_values
-            .push(Primitive::find(name).map(Value::Primitive));
+        self.global_values.push(value);
+        slot
+    }
+
+    fn host_slot(&mut self, name: &str) -> Index {
+        if let Some(Entry {
+            binding: Binding::Variable(slot),
+            imported: false,
+        }) = self.libraries.environment(TOP_LEVEL).get(name)
+        {
+            return *slot;
+        }
+        let slot = self.allocate_global(None);
+        self.libraries
+            .environment_mut(TOP_LEVEL)
+            .insert(name.to_owned(), Entry::owned(Binding::Variable(slot)));
         slot
     }
 
@@ -785,7 +815,8 @@ impl Engine {
             },
         };
         let slots = usize::from(self.functions[frame.function as usize].slots);
-        let result = self.dispatch(frame, slots);
+        let mut fuel = self.instruction_limit.unwrap_or(u64::MAX);
+        let result = self.dispatch(frame, slots, &mut fuel);
         self.registers.clear();
         result
     }
@@ -886,6 +917,17 @@ impl Engine {
     }
 
     fn run(&mut self, function: Index, slots: usize, closure: Option<Index>) -> Result<Value> {
+        let mut fuel = self.instruction_limit.unwrap_or(u64::MAX);
+        self.run_with_fuel(function, slots, closure, &mut fuel)
+    }
+
+    fn run_with_fuel(
+        &mut self,
+        function: Index,
+        slots: usize,
+        closure: Option<Index>,
+        fuel: &mut u64,
+    ) -> Result<Value> {
         self.frames.clear();
         let frame = Frame {
             function,
@@ -894,7 +936,7 @@ impl Engine {
             base: 0,
             return_to: 0,
         };
-        let result = self.dispatch(frame, slots);
+        let result = self.dispatch(frame, slots, fuel);
         // Registers can contain cells, so a new call always starts with clean slots.
         self.registers.clear();
         result
@@ -1080,9 +1122,13 @@ impl Engine {
         None
     }
 
-    fn dispatch(&mut self, mut frame: Frame, mut slots: usize) -> Result<Value> {
+    fn dispatch(
+        &mut self,
+        mut frame: Frame,
+        mut slots: usize,
+        remaining: &mut u64,
+    ) -> Result<Value> {
         let mut args = Vec::new();
-        let mut remaining = self.instruction_limit.unwrap_or(u64::MAX);
         loop {
             if let Some(value) = typed::try_run(self, frame) {
                 let value = value?;
@@ -1093,7 +1139,7 @@ impl Engine {
                 slots = self.functions[frame.function as usize].slots as usize;
                 continue;
             }
-            if let Some(value) = self.run_registers(&mut frame, &mut remaining) {
+            if let Some(value) = self.run_registers(&mut frame, remaining) {
                 let Some(caller) = self.unwind(frame, value) else {
                     return Ok(value);
                 };
@@ -1101,10 +1147,10 @@ impl Engine {
                 slots = self.functions[frame.function as usize].slots as usize;
                 continue;
             }
-            if remaining == 0 {
+            if *remaining == 0 {
                 return Err(Error::new("instruction limit exceeded"));
             }
-            remaining -= 1;
+            *remaining -= 1;
             let op = self.functions[frame.function as usize].code[frame.ip];
             frame.ip += 1;
             let base = frame.base;

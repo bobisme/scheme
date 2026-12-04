@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::{Error, Result, reader::Datum};
+use crate::{Error, Result, libraries::Namespace, reader::Datum};
 
 #[derive(Clone)]
 pub(crate) struct Transformer {
@@ -17,25 +17,29 @@ enum Capture {
 
 type Captures = HashMap<String, Capture>;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    pub(crate) namespace: Namespace,
+    pub(crate) serial: u64,
+}
+
 /// Introduced identifiers first resolve against binders bearing the same mark.
-/// Free references fall back to the top-level transformer definition environment.
+/// Free references use the namespace of the transformer definition.
 pub(crate) fn spelling(name: &str) -> &str {
-    if let Some(mark) = name.strip_prefix('\0')
-        && let Some((_, source)) = mark.split_once('\0')
-    {
-        return source;
-    }
-    name
+    name.strip_prefix('\0')
+        .and_then(|marked| marked.splitn(3, '\0').nth(2))
+        .unwrap_or(name)
+}
+
+pub(crate) fn origin(name: &str) -> Option<Namespace> {
+    name.strip_prefix('\0')?.split_once('\0')?.0.parse().ok()
 }
 
 impl Transformer {
     pub(crate) fn parse(spec: &Datum) -> Result<Self> {
-        let [head, rest @ ..] = spec.list()? else {
+        let [_, rest @ ..] = spec.list()? else {
             return Err(Error::new("empty syntax transformer"));
         };
-        if head.name() != Some("syntax-rules") {
-            return Err(Error::new("expected syntax-rules transformer"));
-        }
         let (ellipsis, literals, rules) = match rest {
             [Datum::Name(ellipsis), literals, rules @ ..] => (ellipsis.as_str(), literals, rules),
             [literals, rules @ ..] => ("...", literals, rules),
@@ -84,14 +88,14 @@ impl Transformer {
     pub(crate) fn expand(
         &self,
         args: &[Datum],
-        mark: u64,
-        lexical: impl Fn(&str) -> bool,
+        mark: Mark,
+        same_binding: impl Fn(&str, &str) -> bool,
     ) -> Result<Datum> {
         let args = Datum::List(args.to_vec(), None);
         let mut remaining = 50_000;
         for (pattern, template) in &self.rules {
             let mut captures = Captures::new();
-            if self.matches(pattern, &args, &mut captures, &lexical, &mut remaining)? {
+            if self.matches(pattern, &args, &mut captures, &same_binding, &mut remaining)? {
                 return self.render(template, &captures, &mut Vec::new(), mark, &mut remaining);
             }
         }
@@ -124,7 +128,7 @@ impl Transformer {
         pattern: &Datum,
         input: &Datum,
         captures: &mut Captures,
-        lexical: &impl Fn(&str) -> bool,
+        same_binding: &impl Fn(&str, &str) -> bool,
         remaining: &mut usize,
     ) -> Result<bool> {
         charge(remaining)?;
@@ -134,17 +138,21 @@ impl Transformer {
                 true
             }
             (Datum::Name(name), _) if name == "_" && !self.literals.contains(name) => true,
-            (Datum::Name(name), Datum::Name(input)) => spelling(input) == name && !lexical(input),
+            (Datum::Name(name), Datum::Name(input)) => same_binding(name, input),
             (Datum::List(pattern, ptail), Datum::List(input, itail)) => self.match_sequence(
                 (pattern, ptail.as_deref()),
                 (input, itail.as_deref()),
                 captures,
-                lexical,
+                same_binding,
                 remaining,
             )?,
-            (Datum::Vector(pattern), Datum::Vector(input)) => {
-                self.match_sequence((pattern, None), (input, None), captures, lexical, remaining)?
-            }
+            (Datum::Vector(pattern), Datum::Vector(input)) => self.match_sequence(
+                (pattern, None),
+                (input, None),
+                captures,
+                same_binding,
+                remaining,
+            )?,
             (pattern, input) => pattern == input,
         })
     }
@@ -154,7 +162,7 @@ impl Transformer {
         mut pattern: (&[Datum], Option<&Datum>),
         mut input: (&[Datum], Option<&Datum>),
         captures: &mut Captures,
-        lexical: &impl Fn(&str) -> bool,
+        same_binding: &impl Fn(&str, &str) -> bool,
         remaining: &mut usize,
     ) -> Result<bool> {
         while let Some((head, rest)) = pattern.0.split_first() {
@@ -164,7 +172,7 @@ impl Transformer {
                 let mut groups = Vec::new();
                 for item in input.0 {
                     let mut group = Captures::new();
-                    if !self.matches(head, item, &mut group, lexical, remaining)? {
+                    if !self.matches(head, item, &mut group, same_binding, remaining)? {
                         break;
                     }
                     groups.push(group);
@@ -176,7 +184,7 @@ impl Transformer {
                         (&rest[1..], pattern.1),
                         (&input.0[count..], input.1),
                         &mut suffix,
-                        lexical,
+                        same_binding,
                         remaining,
                     )? {
                         captures.extend(suffix);
@@ -195,7 +203,7 @@ impl Transformer {
             let Some((item, input_rest)) = input.0.split_first() else {
                 return Ok(false);
             };
-            if !self.matches(head, item, captures, lexical, remaining)? {
+            if !self.matches(head, item, captures, same_binding, remaining)? {
                 return Ok(false);
             }
             pattern.0 = rest;
@@ -206,10 +214,10 @@ impl Transformer {
                 if input.0.is_empty()
                     && let Some(rest) = input.1
                 {
-                    self.matches(tail, rest, captures, lexical, remaining)
+                    self.matches(tail, rest, captures, same_binding, remaining)
                 } else {
                     let rest = Datum::List(input.0.to_vec(), input.1.cloned().map(Box::new));
-                    self.matches(tail, &rest, captures, lexical, remaining)
+                    self.matches(tail, &rest, captures, same_binding, remaining)
                 }
             }
             None => Ok(input.0.is_empty() && input.1.is_none()),
@@ -221,7 +229,7 @@ impl Transformer {
         template: &Datum,
         captures: &Captures,
         path: &mut Vec<usize>,
-        mark: u64,
+        mark: Mark,
         remaining: &mut usize,
     ) -> Result<Datum> {
         charge(remaining)?;
@@ -234,7 +242,10 @@ impl Transformer {
                     }
                 }
             }
-            Datum::Name(name) => Datum::Name(format!("\0{mark}\0{}", spelling(name))),
+            Datum::Name(name) if origin(name).is_some() => template.clone(),
+            Datum::Name(name) => {
+                Datum::Name(format!("\0{}\0{}\0{name}", mark.namespace, mark.serial))
+            }
             Datum::List(items, tail) => {
                 if let [ellipsis, item] = items.as_slice()
                     && tail.is_none()
@@ -269,7 +280,7 @@ impl Transformer {
         datum: &Datum,
         captures: &Captures,
         path: &mut Vec<usize>,
-        mark: u64,
+        mark: Mark,
         remaining: &mut usize,
     ) -> Result<Datum> {
         charge(remaining)?;
@@ -301,7 +312,7 @@ impl Transformer {
         mut items: &[Datum],
         captures: &Captures,
         path: &mut Vec<usize>,
-        mark: u64,
+        mark: Mark,
         remaining: &mut usize,
     ) -> Result<Vec<Datum>> {
         let mut output = Vec::new();

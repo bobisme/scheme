@@ -1,41 +1,60 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use crate::{
     Error, Result,
-    macros::{Transformer, spelling},
+    libraries::{Binding, Entry, Namespace, TOP_LEVEL, implicit},
+    macros::{Mark, Transformer, origin, spelling},
     primitives::Primitive,
     reader::Datum,
     vm::{Engine, Function, Index, Object, Op, Operand, Reg, Value},
 };
 
-pub(crate) fn compile(vm: &mut Engine, source: &[Datum]) -> Result<Index> {
-    let macros = vm.macros.clone();
+pub(crate) fn compile(vm: &mut Engine, source: &[Datum], namespace: Namespace) -> Result<Index> {
+    let macro_count = vm.libraries.macros.len();
     let mut compiler = Compiler {
         vm,
+        namespace,
         scopes: Vec::new(),
         functions: Vec::new(),
         current: 0,
-        macros,
+        macro_changes: Vec::new(),
         expansion_depth: 0,
     };
     compiler.reserve_function();
-    compiler.globals(source)?;
-    let out = compiler.slots(1)?;
-    compiler.sequence(source, out, true, true)?;
+    let compiled = compiler.globals(source).and_then(|()| {
+        let out = compiler.slots(1)?;
+        compiler.sequence(source, out, true, true)?;
+        Ok(out)
+    });
+    let out = match compiled {
+        Ok(out) => out,
+        Err(error) => {
+            let environment = compiler.vm.libraries.environment_mut(namespace);
+            for (name, previous) in compiler.macro_changes.into_iter().rev() {
+                if let Some(previous) = previous {
+                    environment.insert(name, previous);
+                } else {
+                    environment.remove(&name);
+                }
+            }
+            compiler.vm.libraries.macros.truncate(macro_count);
+            return Err(error);
+        }
+    };
     compiler.emit(Op::Return(out));
     compiler.optimize_registers();
     let entry = compiler.vm.functions.len() as Index;
     compiler.vm.functions.extend(compiler.functions);
-    compiler.vm.macros = compiler.macros;
     Ok(entry)
 }
 
 struct Compiler<'a> {
     vm: &'a mut Engine,
+    namespace: Namespace,
     scopes: Vec<HashMap<String, (usize, Reg)>>,
     functions: Vec<Function>,
     current: usize,
-    macros: HashMap<String, Arc<Transformer>>,
+    macro_changes: Vec<(String, Option<Entry>)>,
     expansion_depth: usize,
 }
 
@@ -224,15 +243,15 @@ impl Compiler<'_> {
             let Ok(form) = datum.list() else { continue };
             match form
                 .split_first()
-                .and_then(|(head, rest)| head.name().map(|name| (name, rest)))
+                .and_then(|(head, rest)| self.syntax_of(head).map(|name| (name, rest)))
             {
                 Some(("define", rest)) => {
-                    self.vm.global_slot(definition(rest)?.0);
+                    self.define_global(self.namespace, definition(rest)?.0)?;
                 }
                 Some(("define-values", [names, _])) => {
                     let (names, rest) = formals(names)?;
                     for name in names.iter().chain(rest) {
-                        self.vm.global_slot(identifier(name)?);
+                        self.define_global(self.namespace, identifier(name)?)?;
                     }
                 }
                 Some(("begin", rest)) => self.globals(rest)?,
@@ -317,7 +336,7 @@ impl Compiler<'_> {
             let Ok([head, rest @ ..]) = form.list() else {
                 break;
             };
-            match head.name() {
+            match self.syntax_of(head) {
                 Some("define") => {
                     let slot = self.slots(1)?;
                     self.bind(definition(rest)?.0, slot)?;
@@ -366,34 +385,142 @@ impl Compiler<'_> {
     fn variable(&mut self, name: &str, out: Reg) -> Result<()> {
         if let Some(slot) = self.local(name)? {
             self.emit(Op::Copy(out, slot));
-        } else if let Some(p) = self.primitive(name) {
-            self.set_constant(out, Value::Primitive(p));
         } else {
-            let slot = match self.vm.globals.get(name) {
-                Some(&slot) => slot,
-                None => self.vm.global_slot(spelling(name)),
-            };
-            self.emit(Op::Global(out, slot));
+            match self
+                .resolve(self.namespace, name)
+                .map(|entry| entry.binding)
+            {
+                Some(Binding::Variable(slot)) => {
+                    self.emit(Op::Global(out, slot));
+                }
+                Some(Binding::Primitive(primitive)) => {
+                    self.set_constant(out, Value::Primitive(primitive))
+                }
+                Some(_) => return Err(syntax("expected a variable or procedure")),
+                None => {
+                    let namespace = origin(name).unwrap_or(self.namespace);
+                    if namespace != TOP_LEVEL {
+                        return Err(Error::new(format!(
+                            "unbound library identifier: {}",
+                            spelling(name)
+                        )));
+                    }
+                    let slot = self.define_global(namespace, spelling(name))?;
+                    self.emit(Op::Global(out, slot));
+                }
+            }
         }
         Ok(())
     }
 
-    fn primitive(&self, name: &str) -> Option<Primitive> {
-        if let Some(name) = self.keyword(name)
-            && !self.macros.contains_key(name)
+    fn keyword(&self, name: &str) -> Option<&'static str> {
+        match self.nonlocal(name) {
+            Some(Binding::Syntax(syntax)) => Some(syntax),
+            _ => None,
+        }
+    }
+
+    fn syntax_of(&self, datum: &Datum) -> Option<&'static str> {
+        datum.name().and_then(|name| self.keyword(name))
+    }
+
+    fn nonlocal(&self, name: &str) -> Option<Binding> {
+        if self.binding(name).is_some() {
+            return None;
+        }
+        self.resolve(self.namespace, name)
+            .map(|entry| entry.binding)
+    }
+
+    fn resolve(&self, context: Namespace, name: &str) -> Option<Entry> {
+        let libraries = &self.vm.libraries;
+        let here = libraries.environment(context);
+        if let Some(&exact) = here.get(name) {
+            return Some(exact);
+        }
+        let namespace = origin(name).unwrap_or(context);
+        let source = spelling(name);
+        if source != name
+            && let Some(&entry) = libraries
+                .environment(namespace)
+                .get(name)
+                .or_else(|| libraries.environment(namespace).get(source))
         {
-            Primitive::find(name)
+            return Some(entry);
+        }
+        if namespace == TOP_LEVEL {
+            implicit(source).map(Entry::owned)
         } else {
             None
         }
     }
 
-    fn keyword<'a>(&self, name: &'a str) -> Option<&'a str> {
-        let source = spelling(name);
-        (self.binding(name).is_none()
-            && !self.vm.globals.contains_key(name)
-            && !self.vm.globals.contains_key(source))
-        .then_some(source)
+    fn define_global(&mut self, namespace: Namespace, name: &str) -> Result<Index> {
+        if let Some(entry) = self.vm.libraries.environment(namespace).get(name) {
+            if entry.imported {
+                return Err(Error::new(format!(
+                    "cannot redefine imported binding: {name}"
+                )));
+            }
+            if let Binding::Variable(slot) = entry.binding {
+                return Ok(slot);
+            }
+        }
+        let initial = if namespace == TOP_LEVEL {
+            Primitive::find(name).map(Value::Primitive)
+        } else {
+            None
+        };
+        let slot = self.vm.allocate_global(initial);
+        self.vm
+            .libraries
+            .environment_mut(namespace)
+            .insert(name.to_owned(), Entry::owned(Binding::Variable(slot)));
+        Ok(slot)
+    }
+
+    fn define_macro(&mut self, name: &str, transformer: &Datum) -> Result<()> {
+        if self
+            .vm
+            .libraries
+            .environment(self.namespace)
+            .get(name)
+            .is_some_and(|entry| entry.imported)
+        {
+            return Err(Error::new(format!(
+                "cannot redefine imported binding: {name}"
+            )));
+        }
+        let [head, ..] = transformer.list()? else {
+            return Err(syntax("empty syntax transformer"));
+        };
+        if self.syntax_of(head) != Some("syntax-rules") {
+            return Err(syntax("expected syntax-rules transformer"));
+        }
+        let transformer = Transformer::parse(transformer)?;
+        let index = self.vm.libraries.macros.len();
+        self.vm.libraries.macros.push((self.namespace, transformer));
+        let previous = self
+            .vm
+            .libraries
+            .environment_mut(self.namespace)
+            .insert(name.to_owned(), Entry::owned(Binding::Macro(index)));
+        self.macro_changes.push((name.to_owned(), previous));
+        Ok(())
+    }
+
+    fn same_literal(&self, namespace: Namespace, literal: &str, input: &str) -> bool {
+        if self.binding(input).is_some() {
+            return false;
+        }
+        match (
+            self.resolve(namespace, literal),
+            self.resolve(self.namespace, input),
+        ) {
+            (Some(definition), Some(use_site)) => definition.binding == use_site.binding,
+            (None, None) => spelling(literal) == spelling(input),
+            _ => false,
+        }
     }
 
     fn lambda(&mut self, params: &Datum, body: &[Datum], out: Reg) -> Result<()> {
@@ -434,20 +561,30 @@ impl Compiler<'_> {
         };
         let operator = &form[0];
         let args = &form[1..];
-        let keyword = operator.name().and_then(|name| self.keyword(name));
-        if let Some(transformer) = keyword.and_then(|name| self.macros.get(name)).cloned() {
+        let binding = operator.name().and_then(|name| self.nonlocal(name));
+        if let Some(Binding::Macro(index)) = binding {
             if self.expansion_depth >= 96 {
                 return Err(syntax("recursive macro expansion limit exceeded"));
             }
             self.vm.syntax_mark += 1;
-            let expansion = transformer.expand(args, self.vm.syntax_mark, |name| {
-                self.binding(name).is_some()
-            })?;
+            let (namespace, transformer) = &self.vm.libraries.macros[index];
+            let expansion = transformer.expand(
+                args,
+                Mark {
+                    namespace: *namespace,
+                    serial: self.vm.syntax_mark,
+                },
+                |literal, input| self.same_literal(*namespace, literal, input),
+            )?;
             self.expansion_depth += 1;
             let result = self.expr(&expansion, out, tail, global);
             self.expansion_depth -= 1;
             return result;
         }
+        let keyword = match binding {
+            Some(Binding::Syntax(keyword)) => Some(keyword),
+            _ => None,
+        };
         match keyword {
             Some("quote") => {
                 let [value] = args else {
@@ -532,10 +669,7 @@ impl Compiler<'_> {
                 let [name, transformer] = args else {
                     return Err(syntax("define-syntax needs an identifier and transformer"));
                 };
-                self.macros.insert(
-                    identifier(name)?.into(),
-                    Arc::new(Transformer::parse(transformer)?),
-                );
+                self.define_macro(identifier(name)?, transformer)?;
                 self.set_constant(out, Value::Unspecified);
             }
             Some("define-values") => {
@@ -550,7 +684,7 @@ impl Compiler<'_> {
                     let name = identifier(name)?;
                     let input = slots + i as Reg;
                     if global {
-                        let global = self.vm.global_slot(name);
+                        let global = self.define_global(self.namespace, name)?;
                         self.emit(Op::SetGlobal(global, input));
                     } else {
                         let slot = self.local(name)?.ok_or_else(|| {
@@ -575,7 +709,7 @@ impl Compiler<'_> {
                 if let Some(slot) = binding {
                     self.emit(Op::Assign(slot, out));
                 } else {
-                    let slot = self.vm.global_slot(name);
+                    let slot = self.define_global(self.namespace, name)?;
                     self.emit(Op::SetGlobal(slot, out));
                 }
                 self.set_constant(out, Value::Unspecified);
@@ -589,28 +723,18 @@ impl Compiler<'_> {
                 if let Some(slot) = self.local(name)? {
                     self.emit(Op::Assign(slot, out));
                 } else {
-                    let slot = *self
-                        .vm
-                        .globals
-                        .get(name)
-                        .or_else(|| self.vm.globals.get(spelling(name)))
-                        .ok_or_else(|| syntax("assignment to unbound or imported variable"))?;
+                    let Some(Entry {
+                        binding: Binding::Variable(slot),
+                        imported: false,
+                    }) = self.resolve(self.namespace, name)
+                    else {
+                        return Err(syntax("assignment to unbound or imported variable"));
+                    };
                     self.emit(Op::SetGlobal(slot, out));
                 }
                 self.set_constant(out, Value::Unspecified);
             }
-            Some("import") if global => {
-                for spec in args {
-                    let [scheme, base] = spec.list()? else {
-                        return Err(syntax("unsupported import set"));
-                    };
-                    if scheme.name() != Some("scheme") || base.name() != Some("base") {
-                        return Err(syntax("unsupported Scheme library"));
-                    }
-                }
-                self.set_constant(out, Value::Unspecified);
-            }
-            _ => self.application(operator, args, out, tail)?,
+            _ => self.application(operator, args, out, tail, binding)?,
         }
         Ok(())
     }
@@ -655,7 +779,7 @@ impl Compiler<'_> {
         match datum {
             Datum::List(items, tail) => {
                 let nesting = match items.as_slice() {
-                    [name, inner] if tail.is_none() => match (name.name().map(spelling), depth) {
+                    [name, inner] if tail.is_none() => match (self.syntax_of(name), depth) {
                         (Some("unquote"), 1) => return self.expr(inner, out, false, false),
                         (Some("unquote-splicing"), 1) => {
                             return Err(syntax(
@@ -699,7 +823,7 @@ impl Compiler<'_> {
             let slot = self.slots(1)?;
             let splice = if depth == 1
                 && let Ok([name, value]) = item.list()
-                && name.name().map(spelling) == Some("unquote-splicing")
+                && self.syntax_of(name) == Some("unquote-splicing")
             {
                 self.expr(value, slot, false, false)?;
                 true
@@ -915,20 +1039,17 @@ impl Compiler<'_> {
         args: &[Datum],
         out: Reg,
         tail: bool,
+        binding: Option<Binding>,
     ) -> Result<()> {
-        let primitive = operator
-            .name()
-            .and_then(|name| self.primitive(name))
-            .filter(|p| {
-                !matches!(
-                    p,
-                    Primitive::Apply
-                        | Primitive::CallCc
-                        | Primitive::CallWithValues
-                        | Primitive::Values
-                )
-            });
-        if let Some(p) = primitive {
+        if let Some(Binding::Primitive(p)) = binding
+            && !matches!(
+                p,
+                Primitive::Apply
+                    | Primitive::CallCc
+                    | Primitive::CallWithValues
+                    | Primitive::Values
+            )
+        {
             let op = match args {
                 [a] => Op::Unary(out, p, self.operand(a, true)?),
                 [a, b] => {

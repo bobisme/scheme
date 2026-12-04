@@ -9,6 +9,11 @@ macro_rules! primitives {
         pub enum Primitive { $($variant),+ }
 
         impl Primitive {
+            pub(crate) const BINDINGS: &'static [(&'static str, Self)] = &[
+                ("call/cc", Self::CallCc),
+                $(($name, Self::$variant),)+
+            ];
+
             pub(crate) fn find(name: &str) -> Option<Self> {
                 match name {
                     "call/cc" => Some(Self::CallCc),

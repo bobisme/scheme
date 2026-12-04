@@ -28,8 +28,22 @@ or a general host callback until explicit collection.
 ```sh
 cargo run --release -- program.scm
 printf '(+ 20 22)\n' | cargo run --release
+cargo run --example library_embedding
 just check
 ```
+
+The embedding example loads two `define-library` declarations from source
+through `Engine::eval`. A program imports the exported procedure and passes
+it a Rust callback. Libraries keep their own bindings. Imports and re-exports
+share the original binding, including for mutable variables and macros.
+Imports support `only`, `except`, `prefix`, and `rename`.
+
+Put library declarations and imports before program expressions. A declared
+library initializes on its first import in an engine. Import resolution can
+be retried after a missing dependency is registered. If the initializer raises
+an error, the engine remembers the error and preserves effects already performed.
+The instruction limit covers all initializers and the program body in one
+`Engine::eval` call.
 
 ## Language coverage
 
@@ -37,14 +51,16 @@ The current runtime implements an R7RS-small subset. It includes lexical
 closures, proper tail calls for supported tail positions, mutable pairs and
 vectors, fixed-width exact integers, flonums, quasiquotation, multiple values,
 first-class continuations, and top-level `syntax-rules` with nested ellipses
-and hygienic local binders. `(import (scheme base))` accepts the implemented
-base bindings, which are also available in the initial embedding environment.
+and hygienic local binders. Libraries can import and export those macros.
+The implemented `(scheme base)` bindings are also available in the initial
+embedding environment. `(scheme cxr)` exposes the implemented `caddr` and `cadddr`.
 
 Full R7RS-small conformance remains open. In particular, the runtime needs the
-library system and remaining standard libraries, local syntax bindings, ports,
-parameters, exception handlers, `dynamic-wind`, records, bytevectors, numeric
-and reader extensions, and full conformance testing. Exact integers use checked
-64-bit arithmetic. Code and interned symbols remain resident for the life of
+remaining library declarations and source resolution, standard libraries,
+local syntax bindings, ports, parameters, exception handlers, `dynamic-wind`,
+records, bytevectors, numeric and reader extensions, and full conformance
+testing. Exact integers use checked 64-bit arithmetic. Code and interned
+symbols remain resident for the life of
 the engine. An optional bytecode instruction limit bounds VM dispatches per
 entry, leaving the work inside individual primitives and host calls outside
 that limit.
