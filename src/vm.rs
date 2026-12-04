@@ -15,8 +15,8 @@ use std::{
 };
 
 use crate::{
-    Error, Result, compiler,
-    macros::identifier_key,
+    Error, ErrorKind, Result, compiler,
+    macros::{identifier_key, spelling},
     primitives::{self, Primitive},
     reader,
 };
@@ -60,6 +60,20 @@ impl Value {
 
     pub(crate) fn truthy(self) -> bool {
         self != Self::Boolean(false)
+    }
+
+    #[cold]
+    pub(crate) fn expected(self, expected: &str) -> Error {
+        match self {
+            Self::Integer(n) => Error::new(format!("expected {expected}, got {n}")),
+            Self::Float(n) => Error::new(format!("expected {expected}, got {n:?}")),
+            Self::Boolean(value) => Error::new(format!(
+                "expected {expected}, got {}",
+                if value { "#t" } else { "#f" },
+            )),
+            Self::Nil => Error::new(format!("expected {expected}, got ()")),
+            _ => Error::new(format!("expected {expected}")),
+        }
     }
 }
 
@@ -113,6 +127,7 @@ pub(crate) enum Op {
 }
 
 pub(crate) struct Function {
+    pub(crate) name: Option<Box<str>>,
     pub(crate) code: Vec<Op>,
     pub(crate) slots: Reg,
     pub(crate) arity: Reg,
@@ -128,6 +143,16 @@ impl Function {
     fn accepts(&self, count: usize) -> bool {
         let arity = usize::from(self.arity);
         count >= arity && (self.rest || count == arity)
+    }
+
+    #[cold]
+    fn arity_error(&self, actual: usize) -> Error {
+        let name = self.name.as_deref().unwrap_or("procedure");
+        let minimum = if self.rest { "at least " } else { "" };
+        Error::new(format!(
+            "{name}: wrong number of arguments (expected {minimum}{}, got {actual})",
+            self.arity
+        ))
     }
 }
 
@@ -147,7 +172,7 @@ pub(crate) enum Object {
     Scope(dynamic::Scope),
     Parameter(dynamic::Parameter),
     Transfer(dynamic::Transfer),
-    Condition(Value, Value, bool),
+    Condition(Value, Value, Option<Error>),
     CaseProcedure(Box<[Value]>),
     RecordType,
     Record(ObjectRef, Box<[Value]>),
@@ -358,6 +383,12 @@ impl Engine {
         self.eval_compiled(function, &mut fuel)
     }
 
+    /// Evaluate source and identify it by name in diagnostics.
+    pub fn eval_named(&mut self, name: &str, source: &str) -> Result<Value> {
+        self.eval(source)
+            .map_err(|error| error.with_source_name(name))
+    }
+
     pub(crate) fn eval_compiled(&mut self, function: Index, fuel: &mut u64) -> Result<Value> {
         let slots = self.initialize(function, &[], 0)?;
         self.run_with_fuel(function, slots, None, fuel)
@@ -369,7 +400,9 @@ impl Engine {
         name: &str,
         host: impl Fn(&[Value]) -> Result<Value> + Send + Sync + 'static,
     ) {
-        let value = self.allocate(Object::Host(Box::new(host)));
+        let value = self.allocate(Object::Host(Box::new(move |args| {
+            host(args).map_err(|error| error.with_default_kind(ErrorKind::Host))
+        })));
         let index = self.host_slot(name);
         self.global_values[index as usize] = Some(value);
     }
@@ -446,6 +479,7 @@ impl Engine {
                 let function = *self.call_cc_entry.get_or_insert_with(|| {
                     let id = self.functions.len() as Index;
                     self.functions.push(Function {
+                        name: None,
                         code: vec![Op::Tail(0, 1, 1)],
                         slots: 2,
                         arity: 2,
@@ -467,8 +501,12 @@ impl Engine {
                 let slots = self.initialize(function, inputs, 0)?;
                 self.run(function, slots, None)
             }
-            Callee::Primitive(p) => primitives::apply(self, p, inputs),
-            Callee::Port(p) => self.port_call(p, inputs).map_err(|(error, _)| error),
+            Callee::Primitive(p) => {
+                primitives::apply(self, p, inputs).map_err(|error| error.in_operation(p.name()))
+            }
+            Callee::Port(p) => self
+                .port_call(p, inputs)
+                .map_err(|error| error.in_operation(p.name())),
             Callee::Builtin(builtin) => {
                 let mut args = inputs.to_vec();
                 let function = self.prepare_builtin(builtin, &mut args)?;
@@ -513,6 +551,7 @@ impl Engine {
         *self.call_values_entry.get_or_insert_with(|| {
             let id = self.functions.len() as Index;
             self.functions.push(Function {
+                name: None,
                 code: vec![Op::Call(2, 0, 0, 0), Op::TailValues(1, 2)],
                 slots: 3,
                 arity: 2,
@@ -631,9 +670,10 @@ impl Engine {
             )
             .ok_or_else(|| Error::new("invalid pair"));
         }
-        match self.object(value)? {
-            Object::Pair(a, d, _) => Ok((*a, *d)),
-            _ => Err(Error::new("expected a pair")),
+        match self.object(value) {
+            Ok(Object::Pair(a, d, _)) => Ok((*a, *d)),
+            Err(error) if matches!(value, Value::Object(_)) => Err(error),
+            _ => Err(value.expected("a pair")),
         }
     }
 
@@ -686,7 +726,15 @@ impl Engine {
     }
 
     fn global(&self, index: Index) -> Result<Value> {
-        self.global_values[index as usize].ok_or_else(|| Error::new("unbound global variable"))
+        self.global_values[index as usize].ok_or_else(|| self.unbound_global(index))
+    }
+
+    #[cold]
+    fn unbound_global(&self, index: Index) -> Error {
+        match self.libraries.variable_name(index) {
+            Some(name) => Error::new(format!("unbound variable: {}", spelling(name))),
+            None => Error::new("unbound global variable"),
+        }
     }
 
     pub(crate) fn allocate(&mut self, object: Object) -> Value {
@@ -918,7 +966,7 @@ impl Engine {
         let slots = definition.slots as usize;
         let rest = definition.rest;
         if !definition.accepts(args.len()) {
-            return Err(Error::new("wrong number of arguments"));
+            return Err(definition.arity_error(args.len()));
         }
         self.registers.resize(base + slots, Value::Unspecified);
         self.registers[base..base + arity].copy_from_slice(&args[..arity]);
@@ -945,7 +993,7 @@ impl Engine {
     fn call_scalar(&self, function: Index, args: &[Value]) -> Result<Value> {
         let definition = &self.functions[function as usize];
         if args.len() != usize::from(definition.arity) {
-            return Err(Error::new("wrong number of arguments"));
+            return Err(definition.arity_error(args.len()));
         }
         let mut registers = [Value::Unspecified; 16];
         registers[..args.len()].copy_from_slice(args);
@@ -961,7 +1009,8 @@ impl Engine {
                 Op::Move(out, input) => registers[usize::from(out)] = registers[usize::from(input)],
                 Op::Global(out, slot) => registers[usize::from(out)] = self.global(slot)?,
                 Op::Numeric(out, p, a, b) => {
-                    registers[usize::from(out)] = primitives::arithmetic(p, read(a), read(b))?;
+                    registers[usize::from(out)] = primitives::arithmetic(p, read(a), read(b))
+                        .map_err(|error| error.in_operation(p.name()))?;
                 }
                 Op::Jump(target) => {
                     pc = target;
@@ -1032,7 +1081,7 @@ impl Engine {
         let result = loop {
             match self.dispatch(frame, slots, fuel) {
                 Err(error) if self.dynamic.current.is_some() && *fuel != 0 => {
-                    match self.raise_runtime_error(&error) {
+                    match self.raise_runtime_error(error) {
                         Ok(entry) => (frame, slots) = entry,
                         Err(error) => break Err(error),
                     }
@@ -1253,7 +1302,10 @@ impl Engine {
                 continue;
             }
             if *remaining == 0 {
-                return Err(Error::new("instruction limit exceeded"));
+                return Err(Error::new_kind(
+                    ErrorKind::InstructionLimit,
+                    "instruction limit exceeded",
+                ));
             }
             *remaining -= 1;
             let op = self.functions[frame.function as usize].code[frame.ip];
@@ -1317,7 +1369,8 @@ impl Engine {
                 Op::Prim(out, p, first, count) => {
                     args.clear();
                     args.extend_from_slice(&self.registers[at(first)..at(first) + count as usize]);
-                    self.registers[at(out)] = primitives::apply(self, p, &args)?;
+                    self.registers[at(out)] = primitives::apply(self, p, &args)
+                        .map_err(|error| error.in_operation(p.name()))?;
                 }
                 Op::Unpack(input, first, count, rest) => {
                     let value = self.registers[at(input)];
@@ -1340,8 +1393,8 @@ impl Engine {
                     }
                 }
                 Op::Unary(out, p, input) => {
-                    self.registers[at(out)] =
-                        primitives::unary(self, p, self.operand(base, input))?;
+                    self.registers[at(out)] = primitives::unary(self, p, self.operand(base, input))
+                        .map_err(|error| error.in_operation(p.name()))?;
                 }
                 Op::Binary(out, p, left, right) => {
                     self.registers[at(out)] = primitives::binary(
@@ -1349,14 +1402,16 @@ impl Engine {
                         p,
                         self.operand(base, left),
                         self.operand(base, right),
-                    )?;
+                    )
+                    .map_err(|error| error.in_operation(p.name()))?;
                 }
                 Op::Numeric(out, p, left, right) => {
                     self.registers[at(out)] = primitives::arithmetic(
                         p,
                         self.operand(base, left),
                         self.operand(base, right),
-                    )?;
+                    )
+                    .map_err(|error| error.in_operation(p.name()))?;
                 }
                 Op::VectorSet(out, vector, index, value) => {
                     self.registers[at(out)] = primitives::vector_set(
@@ -1364,7 +1419,8 @@ impl Engine {
                         self.operand(base, vector),
                         self.operand(base, index),
                         self.operand(base, value),
-                    )?;
+                    )
+                    .map_err(|error| error.in_operation("vector-set!"))?;
                 }
                 Op::Dynamic(instruction) => {
                     match self.dynamic_instruction(instruction, base)? {
@@ -1435,15 +1491,10 @@ impl Engine {
                                 inputs = &[];
                                 match self.port_call(p, &args) {
                                     Ok(value) => break Some(value),
-                                    Err((error, read)) => {
-                                        let message =
-                                            self.allocate(Object::Text(error.to_string(), false));
-                                        let condition = self.allocate(Object::Condition(
-                                            message,
-                                            Value::Nil,
-                                            read,
-                                        ));
-                                        applied = vec![condition];
+                                    Err(error) => {
+                                        applied = vec![
+                                            self.error_condition(error.in_operation(p.name())),
+                                        ];
                                         callee = Callee::Builtin(Builtin::Raise);
                                     }
                                 }
@@ -1507,7 +1558,8 @@ impl Engine {
                             Callee::Primitive(p) => {
                                 args.clear();
                                 args.extend_from_slice(inputs);
-                                primitives::apply(self, p, &args)?
+                                primitives::apply(self, p, &args)
+                                    .map_err(|error| error.in_operation(p.name()))?
                             }
                             Callee::Continuation(object) => {
                                 args.clear();

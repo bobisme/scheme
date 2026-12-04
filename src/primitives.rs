@@ -24,7 +24,7 @@ macro_rules! primitives {
                 }
             }
 
-            fn name(self) -> &'static str {
+            pub(crate) fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name,)+
                     Self::ParameterBody => unreachable!("internal primitive"),
@@ -347,16 +347,18 @@ pub(crate) fn pair(vm: &Engine, value: Value) -> Result<(Value, Value)> {
 }
 
 pub(crate) fn vector(vm: &Engine, value: Value) -> Result<&[Value]> {
-    match vm.object(value)? {
-        Object::Vector(values, _) => Ok(values),
-        _ => Err(Error::new("expected a vector")),
+    match vm.object(value) {
+        Ok(Object::Vector(values, _)) => Ok(values),
+        Err(error) if matches!(value, Value::Object(_)) => Err(error),
+        _ => Err(value.expected("a vector")),
     }
 }
 
 pub(crate) fn text(vm: &Engine, value: Value) -> Result<&str> {
-    match vm.object(value)? {
-        Object::Text(text, _) => Ok(text),
-        _ => Err(Error::new("expected a string")),
+    match vm.object(value) {
+        Ok(Object::Text(text, _)) => Ok(text),
+        Err(error) if matches!(value, Value::Object(_)) => Err(error),
+        _ => Err(value.expected("a string")),
     }
 }
 

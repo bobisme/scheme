@@ -20,6 +20,7 @@ pub(super) fn search_function(association: bool) -> Function {
     // The comparator runs in its own VM frame. A continuation captured there
     // can restore the cursor, the original arguments, and the pending result.
     Function {
+        name: None,
         code: vec![
             Op::Copy(ARG_KEY, KEY),
             Op::Unary(TEST, Primitive::Null, Operand::Register(LIST)),

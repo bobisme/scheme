@@ -28,6 +28,14 @@ including library initializers, Scheme hooks, and exception handlers.
 Exhaustion returns an error to Rust and clears the active dynamic context.
 Individual primitives and host callbacks each run within one dispatch.
 
+## Diagnosing invalid scripts
+
+Use `Engine::eval_named` with a filename or a display name. The returned
+`Error` has a `kind()`, a `message()`, and an optional `source_name()` and
+`location()`. Reader errors carry a zero-based UTF-8 byte offset and one-based
+line and character column. An error in included source identifies that
+source. The CLI prints the same diagnostic to stderr and exits with status 1.
+
 ## Source and I/O
 
 Place library declarations and imports before program expressions. Imports

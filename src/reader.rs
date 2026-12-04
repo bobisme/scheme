@@ -131,7 +131,10 @@ impl Datum {
     pub fn list(&self) -> Result<&[Self]> {
         match self {
             Self::List(items, None) => Ok(items),
-            _ => Err(Error::new("expected a proper list")),
+            _ => Err(Error::new_kind(
+                crate::ErrorKind::Syntax,
+                "expected a proper list",
+            )),
         }
     }
 }
@@ -142,28 +145,44 @@ pub(crate) fn read(source: &str) -> Result<Vec<Datum>> {
 
 pub(crate) fn read_source(source: &str, fold_case: bool) -> Result<Vec<Datum>> {
     let mut reader = Reader {
+        source,
         rest: source,
         fold_case,
         labels: PendingLabels::default(),
     };
     let mut datums = Vec::new();
-    while let Some(datum) = reader.read_top()? {
+    while let Some(datum) = reader
+        .read_top()
+        .map_err(|e| reader.locate(e, reader.rest))?
+    {
         datums.push(datum);
     }
     Ok(datums)
 }
 
-pub(crate) fn read_next(source: &str, fold_case: bool) -> Result<(Option<Datum>, usize, bool)> {
+pub(crate) fn read_next(
+    source: &str,
+    position: usize,
+    fold_case: bool,
+) -> Result<(Option<Datum>, usize, bool)> {
     let mut reader = Reader {
-        rest: source,
+        source,
+        rest: &source[position..],
         fold_case,
         labels: PendingLabels::default(),
     };
-    let datum = reader.read_top()?;
-    Ok((datum, source.len() - reader.rest.len(), reader.fold_case))
+    let datum = reader
+        .read_top()
+        .map_err(|e| reader.locate(e, reader.rest))?;
+    Ok((
+        datum,
+        source.len() - reader.rest.len() - position,
+        reader.fold_case,
+    ))
 }
 
 struct Reader<'a> {
+    source: &'a str,
     rest: &'a str,
     fold_case: bool,
     labels: PendingLabels,
@@ -174,6 +193,18 @@ fn delimiter(c: char) -> bool {
 }
 
 impl Reader<'_> {
+    #[cold]
+    fn locate(&self, error: Error, at: &str) -> Error {
+        error
+            .with_default_kind(crate::ErrorKind::Read)
+            .at(self.source, self.source.len() - at.len())
+    }
+
+    #[cold]
+    fn error_at(&self, at: &str, message: &str) -> Error {
+        self.locate(Error::new(message), at)
+    }
+
     fn read_top(&mut self) -> Result<Option<Datum>> {
         if !self.skip(0)? {
             return Ok(None);
@@ -200,6 +231,7 @@ impl Reader<'_> {
     fn skip(&mut self, depth: usize) -> Result<bool> {
         loop {
             self.rest = self.rest.trim_start_matches(char::is_whitespace);
+            let start = self.rest;
             if self.eat(";") {
                 self.rest = self.rest.trim_start_matches(|c| c != '\r' && c != '\n');
             } else if self.eat("#|") {
@@ -210,7 +242,9 @@ impl Reader<'_> {
                     } else if self.eat("|#") {
                         level -= 1;
                     } else if self.next().is_none() {
-                        return Err(Error::new("unterminated block comment"));
+                        return Err(
+                            self.error_at(start, "unterminated block comment (expected '|#')")
+                        );
                     }
                 }
             } else if self.eat("#;") {
@@ -239,6 +273,7 @@ impl Reader<'_> {
             return Err(Error::new("reader nesting limit exceeded"));
         }
         self.skip(depth)?;
+        let start = self.rest;
         let abbreviation = match self.rest.chars().next() {
             Some('\'') => Some(("quote", 1)),
             Some('`') => Some(("quasiquote", 1)),
@@ -254,22 +289,22 @@ impl Reader<'_> {
             ));
         }
         if self.eat("(") {
-            return self.list(depth, false);
+            return self.list(start, depth, false);
         }
         if self.eat("#(") {
-            return self.list(depth, true);
+            return self.list(start, depth, true);
         }
         if self.eat("#u8(") || self.eat("#U8(") {
-            return self.bytevector(depth);
+            return self.bytevector(start, depth);
         }
         if let Some(datum) = self.label(depth)? {
             return Ok(datum);
         }
         if self.eat("\"") {
-            return Ok(Datum::Text(self.escaped('"')?));
+            return Ok(Datum::Text(self.escaped(start, '"')?));
         }
         if self.eat("|") {
-            let name = self.escaped('|')?;
+            let name = self.escaped(start, '|')?;
             let name = match identifier_key(&name) {
                 std::borrow::Cow::Owned(escaped) => escaped,
                 std::borrow::Cow::Borrowed(_) => name,
@@ -277,15 +312,19 @@ impl Reader<'_> {
             return Ok(Datum::Name(name));
         }
         if self.eat("#\\") {
-            return self.character().map(Datum::Char);
+            return self
+                .character()
+                .map(Datum::Char)
+                .map_err(|e| self.locate(e, start));
         }
         let fold_case = self.fold_case;
         let token = self.token();
         if token.contains('\0') {
-            return Err(Error::new("NUL in identifier"));
+            return Err(self.error_at(start, "NUL in identifier"));
         }
         match token {
-            "" | "." => Err(Error::new("expected a datum")),
+            "" if start.starts_with(')') => Err(self.error_at(start, "unexpected ')'")),
+            "" | "." => Err(self.error_at(start, "expected a datum")),
             _ if token.eq_ignore_ascii_case("#t") || token.eq_ignore_ascii_case("#true") => {
                 Ok(Datum::Bool(true))
             }
@@ -295,7 +334,7 @@ impl Reader<'_> {
             _ if numbers::looks_numeric(token) => match numbers::parse(token, 10) {
                 Some(Number::Integer(n)) => Ok(Datum::Int(n)),
                 Some(Number::Real(n)) => Ok(Datum::Float(n)),
-                None => Err(Error::new("unsupported number or reader syntax")),
+                None => Err(self.error_at(start, "unsupported number or reader syntax")),
             },
             _ => Ok(Datum::Name(if fold_case {
                 casefold::fold(token)
@@ -375,7 +414,7 @@ impl Reader<'_> {
         Ok(Some(Datum::Label(Label { slot, table: None })))
     }
 
-    fn list(&mut self, depth: usize, vector: bool) -> Result<Datum> {
+    fn list(&mut self, start: &str, depth: usize, vector: bool) -> Result<Datum> {
         let mut items = Vec::new();
         while self.skip(depth)? {
             if self.eat(")") {
@@ -403,21 +442,29 @@ impl Reader<'_> {
             }
             items.push(self.datum(depth + 1)?);
         }
-        Err(Error::new("unterminated list"))
+        let message = if vector {
+            "unterminated vector (expected ')')"
+        } else {
+            "unterminated list (expected ')')"
+        };
+        Err(self.error_at(start, message))
     }
 
-    fn bytevector(&mut self, depth: usize) -> Result<Datum> {
+    fn bytevector(&mut self, start: &str, depth: usize) -> Result<Datum> {
         let mut bytes = Vec::new();
         while self.skip(depth)? {
             if self.eat(")") {
                 return Ok(Datum::Bytevector(bytes.into_boxed_slice()));
             }
+            let element = self.rest;
             let Datum::Int(value) = self.datum(depth + 1)? else {
-                return Err(Error::new("bytevector literal expects exact bytes"));
+                return Err(self.error_at(element, "bytevector literal expects exact bytes"));
             };
-            bytes.push(u8::try_from(value).map_err(|_| Error::new("byte out of range"))?);
+            bytes.push(
+                u8::try_from(value).map_err(|_| self.error_at(element, "byte out of range"))?,
+            );
         }
-        Err(Error::new("unterminated bytevector"))
+        Err(self.error_at(start, "unterminated bytevector (expected ')')"))
     }
 
     fn token(&mut self) -> &str {
@@ -427,7 +474,7 @@ impl Reader<'_> {
         token
     }
 
-    fn escaped(&mut self, terminator: char) -> Result<String> {
+    fn escaped(&mut self, start: &str, terminator: char) -> Result<String> {
         let mut text = String::new();
         while let Some(c) = self.next() {
             if c == terminator {
@@ -437,6 +484,7 @@ impl Reader<'_> {
                 text.push(c);
                 continue;
             }
+            let escape = self.rest;
             let escaped = match self.next() {
                 Some('a') => '\x07',
                 Some('b') => '\x08',
@@ -456,11 +504,11 @@ impl Reader<'_> {
                     self.rest = rest;
                     hex_character(hex)?
                 }
-                _ => return Err(Error::new("invalid escape")),
+                _ => return Err(self.error_at(escape, "invalid escape")),
             };
             text.push(escaped);
         }
-        Err(Error::new("unterminated string or identifier"))
+        Err(self.error_at(start, "unterminated string or identifier"))
     }
 
     fn continue_string(&mut self, first: char) -> Result<()> {

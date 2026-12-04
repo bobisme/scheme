@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{
-    Error, Result,
+    Error, ErrorKind, Result,
     macros::{Transformer, spelling},
     primitives::Primitive,
     reader::{self, Datum},
@@ -184,6 +184,17 @@ impl Libraries {
         }
     }
 
+    pub(crate) fn variable_name(&self, index: Index) -> Option<&str> {
+        std::iter::once(&self.root)
+            .chain(&self.namespaces)
+            .flat_map(|environment| environment.iter())
+            .filter_map(|(name, entry)| {
+                (!entry.imported && entry.binding == Binding::Variable(index))
+                    .then_some(name.as_str())
+            })
+            .min()
+    }
+
     fn add_namespace(&mut self, imports: Exports, library: Name) -> Namespace {
         self.namespaces.push(
             imports
@@ -204,23 +215,27 @@ impl Libraries {
     }
 }
 
+fn library_error(message: impl Into<String>) -> Error {
+    Error::new_kind(ErrorKind::Library, message)
+}
+
 fn identifier(datum: &Datum) -> Result<String> {
     datum
         .name()
         .map(str::to_owned)
-        .ok_or_else(|| Error::new("expected an identifier in library declaration"))
+        .ok_or_else(|| library_error("expected an identifier in library declaration"))
 }
 
 fn name(parts: &[Datum]) -> Result<Name> {
     if parts.is_empty() {
-        return Err(Error::new("empty library name"));
+        return Err(library_error("empty library name"));
     }
     parts
         .iter()
         .map(|part| match part {
             Datum::Name(part) => Ok(NamePart::Identifier(spelling(part).to_owned())),
             Datum::Int(part) if *part >= 0 => Ok(NamePart::Integer(*part)),
-            _ => Err(Error::new("invalid library name component")),
+            _ => Err(library_error("invalid library name component")),
         })
         .collect()
 }
@@ -254,7 +269,7 @@ fn describe(name: &Name) -> String {
 
 fn rename(datum: &Datum) -> Result<(String, String)> {
     let [from, to] = datum.list()? else {
-        return Err(Error::new("expected two names in library rename"));
+        return Err(library_error("expected two names in library rename"));
     };
     Ok((identifier(from)?, identifier(to)?))
 }
@@ -265,13 +280,13 @@ impl Import {
         match parts.first().and_then(Datum::name) {
             Some(operator @ ("only" | "except" | "prefix" | "rename")) => {
                 let [_, import, modifiers @ ..] = parts else {
-                    return Err(Error::new("missing nested library import set"));
+                    return Err(library_error("missing nested library import set"));
                 };
                 let source = Box::new(Self::parse(import)?);
                 match operator {
                     "prefix" => {
                         let [prefix] = modifiers else {
-                            return Err(Error::new("prefix expects one identifier"));
+                            return Err(library_error("prefix expects one identifier"));
                         };
                         Ok(Self::Prefix(source, identifier(prefix)?))
                     }
@@ -313,11 +328,13 @@ impl Declaration {
         depth: usize,
     ) -> Result<()> {
         if depth >= 96 {
-            return Err(Error::new("library declaration expansion limit exceeded"));
+            return Err(library_error(
+                "library declaration expansion limit exceeded",
+            ));
         }
         for clause in clauses {
             let [head, items @ ..] = clause.list()? else {
-                return Err(Error::new("empty library declaration"));
+                return Err(library_error("empty library declaration"));
             };
             match head.name() {
                 Some("import") => {
@@ -331,10 +348,10 @@ impl Declaration {
                             (name.to_owned(), name.to_owned())
                         } else {
                             let [keyword, from, to] = item.list()? else {
-                                return Err(Error::new("invalid library export"));
+                                return Err(library_error("invalid library export"));
                             };
                             if keyword.name() != Some("rename") {
-                                return Err(Error::new("invalid library export"));
+                                return Err(library_error("invalid library export"));
                             }
                             (identifier(from)?, identifier(to)?)
                         };
@@ -357,7 +374,7 @@ impl Declaration {
                     let chosen = engine.select_feature_clause(items)?;
                     self.append(engine, library, chosen, depth + 1)?;
                 }
-                _ => return Err(Error::new("unsupported library declaration")),
+                _ => return Err(library_error("unsupported library declaration")),
             }
         }
         Ok(())
@@ -366,7 +383,9 @@ impl Declaration {
 
 fn insert(exports: &mut Exports, name: String, binding: Binding) -> Result<()> {
     if exports.get(&name).is_some_and(|&old| old != binding) {
-        return Err(Error::new(format!("conflicting library binding: {name}")));
+        return Err(library_error(format!(
+            "conflicting library binding: {name}"
+        )));
     }
     exports.insert(name, binding);
     Ok(())
@@ -376,7 +395,7 @@ fn exported(exports: &Exports, name: &str) -> Result<Binding> {
     exports
         .get(name)
         .copied()
-        .ok_or_else(|| Error::new(format!("library does not export: {name}")))
+        .ok_or_else(|| library_error(format!("library does not export: {name}")))
 }
 
 impl Engine {
@@ -390,7 +409,9 @@ impl Engine {
         &mut self,
         resolver: impl Fn(SourceRequest<'_>) -> Result<Option<String>> + Send + Sync + 'static,
     ) {
-        self.libraries.resolver = Some(Box::new(resolver));
+        self.libraries.resolver = Some(Box::new(move |request| {
+            resolver(request).map_err(|error| error.with_default_kind(ErrorKind::Host))
+        }));
         self.libraries.resolved_includes.clear();
     }
 
@@ -426,7 +447,7 @@ impl Engine {
                 .insert(key, Arc::clone(&source));
             return Ok(source);
         }
-        Err(Error::new(format!("unknown include source: {name}")))
+        Err(library_error(format!("unknown include source: {name}")))
     }
 
     fn read_includes(
@@ -436,15 +457,18 @@ impl Engine {
         fold_case: bool,
     ) -> Result<Vec<Datum>> {
         if names.is_empty() {
-            return Err(Error::new("include expects at least one source name"));
+            return Err(library_error("include expects at least one source name"));
         }
         let mut result = Vec::new();
         for name in names {
             let Datum::Text(name) = name else {
-                return Err(Error::new("include expects literal source names"));
+                return Err(library_error("include expects literal source names"));
             };
             let source = self.include_source(library, name)?;
-            result.extend(reader::read_source(&source, fold_case)?);
+            result.extend(
+                reader::read_source(&source, fold_case)
+                    .map_err(|error| error.with_source_name(name))?,
+            );
         }
         Ok(result)
     }
@@ -470,19 +494,20 @@ impl Engine {
         let Some(source) = resolver(SourceRequest::Library(requested))? else {
             return Ok(None);
         };
-        let datums = reader::read(&source)?;
+        let datums =
+            reader::read(&source).map_err(|error| error.with_source_name(&describe(requested)))?;
         let [definition] = datums.as_slice() else {
-            return Err(Error::new(
+            return Err(library_error(
                 "library resolver must supply one library definition",
             ));
         };
         let [keyword, library, clauses @ ..] = definition.list()? else {
-            return Err(Error::new(
+            return Err(library_error(
                 "library resolver must supply a library definition",
             ));
         };
         if keyword.name() != Some("define-library") || name(library.list()?)? != *requested {
-            return Err(Error::new(format!(
+            return Err(library_error(format!(
                 "resolver supplied a different definition for {}",
                 describe(requested)
             )));
@@ -518,11 +543,11 @@ impl Engine {
         let mut selected = None;
         for (index, clause) in clauses.iter().enumerate() {
             let [condition, body @ ..] = clause.list()? else {
-                return Err(Error::new("empty cond-expand clause"));
+                return Err(library_error("empty cond-expand clause"));
             };
             if condition.name().map(spelling) == Some("else") {
                 if index + 1 != clauses.len() {
-                    return Err(Error::new("cond-expand else clause must be last"));
+                    return Err(library_error("cond-expand else clause must be last"));
                 }
                 return Ok(selected.unwrap_or(body));
             }
@@ -538,7 +563,7 @@ impl Engine {
             return Ok(spelling(feature) == "r7rs");
         }
         let [keyword, args @ ..] = condition.list()? else {
-            return Err(Error::new("empty cond-expand feature requirement"));
+            return Err(library_error("empty cond-expand feature requirement"));
         };
         match (keyword.name().map(spelling), args) {
             (Some("library"), [library]) => self.supply_library(&name(library.list()?)?),
@@ -553,7 +578,7 @@ impl Engine {
                 }
                 Ok(identity)
             }
-            _ => Err(Error::new("invalid cond-expand feature requirement")),
+            _ => Err(library_error("invalid cond-expand feature requirement")),
         }
     }
 
@@ -574,14 +599,14 @@ impl Engine {
             match head.name() {
                 Some("define-library") => {
                     let [library, clauses @ ..] = args else {
-                        return Err(Error::new("define-library needs a name"));
+                        return Err(library_error("define-library needs a name"));
                     };
                     let name = name(library.list()?)?;
                     if reserved(&name)
                         || self.libraries.definitions.contains_key(&name)
                         || declarations.contains_key(&name)
                     {
-                        return Err(Error::new(format!(
+                        return Err(library_error(format!(
                             "library already defined or reserved: {}",
                             describe(&name)
                         )));
@@ -606,7 +631,9 @@ impl Engine {
                     .get(name)
                     .is_some_and(|entry| entry.binding != *binding)
                 {
-                    return Err(Error::new(format!("conflicting library binding: {name}")));
+                    return Err(library_error(format!(
+                        "conflicting library binding: {name}"
+                    )));
                 }
             }
             root.extend(bindings.into_iter().map(|(name, binding)| {
@@ -680,7 +707,7 @@ impl Engine {
 
     fn load_library(&mut self, name: &Name, fuel: &mut u64, depth: usize) -> Result<Arc<Exports>> {
         if depth >= 128 {
-            return Err(Error::new("library dependency limit exceeded"));
+            return Err(library_error("library dependency limit exceeded"));
         }
         if let Some(base) = standard(name) {
             let primitives = Primitive::BINDINGS.iter().filter_map(|&(name, primitive)| {
@@ -714,7 +741,12 @@ impl Engine {
                         Binding::Syntax("case-lambda"),
                     )])));
                 }
-                _ => return Err(Error::new(format!("unknown library: {}", describe(name)))),
+                _ => {
+                    return Err(library_error(format!(
+                        "unknown library: {}",
+                        describe(name)
+                    )));
+                }
             }
         }
         self.supply_library(name)?;
@@ -722,12 +754,12 @@ impl Engine {
             .libraries
             .definitions
             .get_mut(name)
-            .ok_or_else(|| Error::new(format!("unknown library: {}", describe(name))))?;
+            .ok_or_else(|| library_error(format!("unknown library: {}", describe(name))))?;
         let clauses = match entry {
             Library::Loaded(exports) => return Ok(Arc::clone(exports)),
             Library::Failed(error) => return Err(error.clone()),
             Library::Loading => {
-                return Err(Error::new(format!(
+                return Err(library_error(format!(
                     "cyclic library import: {}",
                     describe(name)
                 )));
@@ -773,7 +805,7 @@ impl Engine {
         for (private, public) in &declaration.exports {
             let binding = environment
                 .get(private)
-                .ok_or_else(|| Error::new(format!("unbound library export: {private}")))?
+                .ok_or_else(|| library_error(format!("unbound library export: {private}")))?
                 .binding;
             insert(&mut bindings, public.clone(), binding)?;
         }

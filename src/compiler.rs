@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    Error, Result,
+    Error, ErrorKind, Result,
     libraries::{Binding, Entry, Namespace, TOP_LEVEL, implicit},
     macros::{Mark, Transformer, identifier_key, spelling},
     primitives::Primitive,
@@ -82,7 +82,7 @@ pub(crate) fn compile(vm: &mut Engine, source: &[Datum], namespace: Namespace) -
                 }
             }
             compiler.vm.libraries.macros.truncate(macro_count);
-            return Err(error);
+            return Err(error.with_default_kind(ErrorKind::Syntax));
         }
     };
     compiler.emit(Op::Return(out));
@@ -173,6 +173,7 @@ impl Compiler<'_> {
     fn reserve_function(&mut self) -> usize {
         let id = self.functions.len();
         self.functions.push(Function {
+            name: None,
             code: Vec::new(),
             slots: 0,
             arity: 0,
@@ -761,7 +762,13 @@ impl Compiler<'_> {
         }
     }
 
-    fn lambda(&mut self, params: &Datum, body: &[Datum], out: Reg) -> Result<()> {
+    fn lambda(
+        &mut self,
+        params: &Datum,
+        body: &[Datum],
+        out: Reg,
+        name: Option<&str>,
+    ) -> Result<()> {
         let parent = self.current;
         let function = self.reserve_function();
         self.current = function;
@@ -772,6 +779,7 @@ impl Compiler<'_> {
             let slot = self.slots(1)?;
             self.bind(identifier(param)?, slot)?;
         }
+        self.functions[function].name = name.map(|name| spelling(name).into());
         self.functions[function].arity = params.len() as Reg;
         self.functions[function].rest = rest.is_some();
         let result = self.slots(1)?;
@@ -929,7 +937,7 @@ impl Compiler<'_> {
                 let [params, body @ ..] = args else {
                     return Err(syntax("missing lambda formals"));
                 };
-                self.lambda(params, body, out)?;
+                self.lambda(params, body, out, None)?;
             }
             Some("case-lambda") => self.case_lambda(args, out)?,
             Some("let" | "let*" | "letrec" | "letrec*") => {
@@ -1061,7 +1069,12 @@ impl Compiler<'_> {
                     return Err(syntax("definitions must occur at the start of the body"));
                 }
                 if let Some(params) = params {
-                    self.lambda(&params, body, out)?;
+                    self.lambda(&params, body, out, Some(name))?;
+                } else if let Datum::List(form, None) = &body[0]
+                    && let [operator, params, body @ ..] = form.as_slice()
+                    && self.syntax_of(operator) == Some("lambda")
+                {
+                    self.lambda(params, body, out, Some(name))?;
                 } else {
                     self.expr(&body[0], out, false, false)?;
                 }
@@ -1083,7 +1096,7 @@ impl Compiler<'_> {
             let [params, body @ ..] = clause.list()? else {
                 return Err(syntax("missing case-lambda formals"));
             };
-            self.lambda(params, body, first + i as Reg)?;
+            self.lambda(params, body, first + i as Reg, None)?;
         }
         self.emit(Op::CaseProcedure(out, first, clauses.len() as Reg));
         Ok(())
@@ -1197,7 +1210,7 @@ impl Compiler<'_> {
             self.patch(identity);
         }
         let args = self.slots(2)?;
-        self.lambda(&Datum::List(Vec::new(), None), body, args)?;
+        self.lambda(&Datum::List(Vec::new(), None), body, args, None)?;
         self.emit(Op::Dynamic(Instruction::PackParameters(
             args + 1,
             first,
@@ -1475,7 +1488,7 @@ impl Compiler<'_> {
             let loop_slot = self.slots(1)?;
             self.bind(name, loop_slot)?;
             let lambda = self.slots(1)?;
-            self.lambda(&Datum::List(params, None), body, lambda)?;
+            self.lambda(&Datum::List(params, None), body, lambda, Some(name))?;
             self.emit(Op::Assign(loop_slot, lambda));
             self.emit(if tail {
                 Op::Tail(lambda, inputs, bindings.len() as Reg)

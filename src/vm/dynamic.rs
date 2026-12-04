@@ -251,6 +251,7 @@ impl Builtin {
             }
         };
         Function {
+            name: None,
             code,
             slots,
             arity: self.arity(),
@@ -341,7 +342,7 @@ impl Engine {
                     return Err(Error::new("expected an error message string"));
                 }
                 let irritants = self.list(irritants.iter().copied());
-                let condition = self.allocate(Object::Condition(message, irritants, false));
+                let condition = self.allocate(Object::Condition(message, irritants, None));
                 args.clear();
                 args.push(condition);
                 builtin = Builtin::Raise;
@@ -454,9 +455,13 @@ impl Engine {
         self.replace_with_entry(function, &[plan, Value::Integer(0)])
     }
 
-    pub(super) fn raise_runtime_error(&mut self, error: &Error) -> Result<(Frame, usize)> {
-        let message = self.allocate(Object::Text(error.to_string(), false));
-        let condition = self.allocate(Object::Condition(message, Value::Nil, false));
+    pub(super) fn error_condition(&mut self, error: Error) -> Value {
+        let message = self.allocate(Object::Text(error.message().to_owned(), false));
+        self.allocate(Object::Condition(message, Value::Nil, Some(error)))
+    }
+
+    pub(super) fn raise_runtime_error(&mut self, error: Error) -> Result<(Frame, usize)> {
+        let condition = self.error_condition(error);
         let function = self.dynamic_entry(Builtin::Raise);
         self.replace_with_entry(function, &[condition])
     }
@@ -521,7 +526,10 @@ impl Engine {
     }
 
     fn raised_error(&self, condition: Value) -> Result<Error> {
-        if let Ok(Object::Condition(message, irritants, _)) = self.object(condition) {
+        if let Ok(Object::Condition(message, irritants, diagnostic)) = self.object(condition) {
+            if let Some(error) = diagnostic {
+                return Ok(error.clone());
+            }
             let Object::Text(message, _) = self.object(*message)? else {
                 unreachable!()
             };

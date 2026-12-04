@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use crate::{
-    Error, Result,
+    Error, ErrorKind, Result,
     primitives::{Primitive, arity, index, text},
     reader::{self, Datum},
 };
@@ -63,16 +63,6 @@ impl Port {
         matches!(self.buffer, Buffer::TextInput(_) | Buffer::TextOutput(_))
     }
 }
-
-struct PortError(Error, bool);
-
-impl From<Error> for PortError {
-    fn from(error: Error) -> Self {
-        Self(error, false)
-    }
-}
-
-type PortResult<T> = std::result::Result<T, PortError>;
 
 impl Engine {
     pub(crate) fn primitive_value(&mut self, primitive: Primitive) -> Value {
@@ -145,16 +135,11 @@ impl Engine {
         }
     }
 
-    fn read_text(
-        &mut self,
-        p: Primitive,
-        which: Option<&Value>,
-        count: usize,
-    ) -> PortResult<Value> {
+    fn read_text(&mut self, p: Primitive, which: Option<&Value>, count: usize) -> Result<Value> {
         use Primitive::*;
         let port = self.select_port(which, Current::Input)?;
         let Buffer::TextInput(input) = self.open_buffer(port)? else {
-            return Err(Error::new("expected a textual input port").into());
+            return Err(Error::new("expected a textual input port"));
         };
         let remainder = &input.data[input.position..];
         match p {
@@ -169,14 +154,15 @@ impl Engine {
                 None => Ok(Value::Eof),
             },
             Read => {
-                let (datum, consumed, fold_case) = reader::read_next(remainder, input.fold_case)
-                    .map_err(|e| PortError(e, true))?;
+                let (datum, consumed, fold_case) =
+                    reader::read_next(&input.data, input.position, input.fold_case)
+                        .map_err(|error| error.with_source_name("<input-port>"))?;
                 input.position += consumed;
                 input.fold_case = fold_case;
                 match datum {
                     Some(datum) => LiteralCache::default()
                         .build(self, &datum, true)
-                        .map_err(|error| PortError(error, true)),
+                        .map_err(|error| error.with_default_kind(ErrorKind::Read)),
                     None => Ok(Value::Eof),
                 }
             }
@@ -324,16 +310,7 @@ impl Engine {
         Ok(Value::Unspecified)
     }
 
-    pub(super) fn port_call(
-        &mut self,
-        p: Primitive,
-        args: &[Value],
-    ) -> std::result::Result<Value, (Error, bool)> {
-        self.port_operation(p, args)
-            .map_err(|PortError(error, read)| (error, read))
-    }
-
-    fn port_operation(&mut self, p: Primitive, args: &[Value]) -> PortResult<Value> {
+    pub(super) fn port_call(&mut self, p: Primitive, args: &[Value]) -> Result<Value> {
         use Primitive::*;
         let value = match (p, args) {
             (CurrentInputPort | CurrentOutputPort | CurrentErrorPort, []) => {
@@ -357,7 +334,7 @@ impl Engine {
                 let port = self.port_mut(*value)?;
                 if (p == CloseInputPort && !port.input()) || (p == CloseOutputPort && port.input())
                 {
-                    return Err(Error::new("port direction does not match close procedure").into());
+                    return Err(Error::new("port direction does not match close procedure"));
                 }
                 port.closed = true;
                 Value::Unspecified
@@ -380,13 +357,13 @@ impl Engine {
             (OpenOutputBytevector, []) => self.new_port(Buffer::BinaryOutput(Vec::new())),
             (GetOutputString, [port]) => {
                 let Buffer::TextOutput(data) = &self.port(*port)?.buffer else {
-                    return Err(Error::new("expected a string output port").into());
+                    return Err(Error::new("expected a string output port"));
                 };
                 self.allocate(Object::Text(data.clone(), true))
             }
             (GetOutputBytevector, [port]) => {
                 let Buffer::BinaryOutput(data) = &self.port(*port)?.buffer else {
-                    return Err(Error::new("expected a bytevector output port").into());
+                    return Err(Error::new("expected a bytevector output port"));
                 };
                 self.allocate(Object::Bytevector(data.as_slice().into(), true))
             }
@@ -394,7 +371,7 @@ impl Engine {
             (EofP, [value]) => Value::Boolean(*value == Value::Eof),
             (ReadErrorP, [value]) => Value::Boolean(matches!(
                 self.object(*value),
-                Ok(Object::Condition(_, _, true))
+                Ok(Object::Condition(_, _, Some(error))) if error.kind() == ErrorKind::Read
             )),
             (Read | CharReady | ReadChar | PeekChar | ReadLine, optional)
                 if optional.len() <= 1 =>
@@ -445,10 +422,10 @@ impl Engine {
                 let port = self.select_port(optional.first(), Current::Output)?;
                 match self.open_buffer(port)? {
                     Buffer::TextOutput(_) | Buffer::BinaryOutput(_) => Value::Unspecified,
-                    _ => return Err(Error::new("expected an output port").into()),
+                    _ => return Err(Error::new("expected an output port")),
                 }
             }
-            _ => return Err(arity().into()),
+            _ => return Err(arity()),
         };
         Ok(value)
     }
@@ -487,7 +464,7 @@ pub(super) fn write_symbol(out: &mut String, value: &str) {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"!$%&*/:<=>?^_~+-.@".contains(&b))
         && !numeric_prefix
-        && matches!(reader::read_next(value, false), Ok((Some(Datum::Name(ref name)), _, _)) if name == value)
+        && matches!(reader::read_next(value, 0, false), Ok((Some(Datum::Name(ref name)), _, _)) if name == value)
     {
         out.push_str(value);
     } else {

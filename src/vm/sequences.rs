@@ -55,6 +55,7 @@ pub(super) fn iterator_function(kind: SequenceKind, collect: bool) -> Function {
     }
     code.push(Op::Return(RESULT));
     Function {
+        name: None,
         code,
         slots: 8,
         arity: 4,
