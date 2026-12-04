@@ -1,5 +1,39 @@
 use scheme::{Engine, Value};
 
+#[test]
+fn base_comparisons_check_each_argument_and_preserve_case() -> scheme::Result<()> {
+    let mut vm = Engine::new();
+    vm.eval("(import (scheme base))")?;
+    for (source, result) in [
+        ("(boolean=? #t #t)", true),
+        ("(boolean=? #t #t #f)", false),
+        ("(symbol=? 'bitBlt (string->symbol \"bitBlt\"))", true),
+        ("(symbol=? 'bitBlt 'bitblt)", false),
+        ("(apply char<? '(#\\a #\\λ #\\μ))", true),
+        ("(char<=? #\\λ #\\λ)", true),
+        ("(char>? #\\b #\\b)", false),
+        ("(char>=? #\\μ #\\λ #\\λ)", true),
+        ("(char=? #\\a #\\A)", false),
+        ("(string=? \"λ\" (string-append \"\" \"λ\"))", true),
+        ("(string<? \"\" \"a\" \"aa\" \"λ\")", true),
+        ("(string<=? \"λ\" \"λ\")", true),
+        ("(string>? \"a\" \"a\")", false),
+        ("(string>=? \"λ\" \"a\" \"\")", true),
+    ] {
+        assert_eq!(vm.eval(source)?, Value::Boolean(result), "{source}");
+    }
+    for source in [
+        "(boolean=? #f)",
+        "(boolean=? #t #f 0)",
+        "(symbol=? 'a \"a\")",
+        "(char<?)",
+        "(string>? \"a\" #\\a)",
+    ] {
+        assert!(vm.eval(source).is_err(), "{source}");
+    }
+    Ok(())
+}
+
 fn evaluate(source: &str) -> Value {
     Engine::new().eval(source).unwrap()
 }

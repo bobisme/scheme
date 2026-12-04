@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use crate::{
     Error, Result,
     vm::{Engine, Object, Value},
@@ -50,6 +52,11 @@ primitives! {
     StringLength => "string-length", StringRef => "string-ref", StringAppend => "string-append",
     StringToSymbol => "string->symbol", SymbolToString => "symbol->string",
     RaiseError => "error",
+    BooleanEq => "boolean=?", SymbolEq => "symbol=?",
+    CharEq => "char=?", CharLt => "char<?", CharLe => "char<=?",
+    CharGt => "char>?", CharGe => "char>=?",
+    StringEq => "string=?", StringLt => "string<?", StringLe => "string<=?",
+    StringGt => "string>?", StringGe => "string>=?",
 }
 
 fn arity() -> Error {
@@ -74,6 +81,63 @@ fn number(value: Value) -> Result<f64> {
 
 fn index(value: Value) -> Result<usize> {
     usize::try_from(value.as_integer()?).map_err(|_| Error::new("expected a nonnegative index"))
+}
+
+fn ordered<T: Ord>(
+    args: &[Value],
+    get: impl Fn(Value) -> Result<T>,
+    accept: fn(Ordering) -> bool,
+) -> Result<Value> {
+    if args.len() < 2 {
+        return Err(arity());
+    }
+    let mut previous = get(args[0])?;
+    let mut matches = true;
+    for &arg in &args[1..] {
+        let next = get(arg)?;
+        matches &= accept(previous.cmp(&next));
+        previous = next;
+    }
+    Ok(Value::Boolean(matches))
+}
+
+fn nonnumeric_order(vm: &Engine, primitive: Primitive, args: &[Value]) -> Result<Value> {
+    use Primitive::*;
+    let accept = match primitive {
+        BooleanEq | SymbolEq | CharEq | StringEq => Ordering::is_eq,
+        CharLt | StringLt => Ordering::is_lt,
+        CharLe | StringLe => Ordering::is_le,
+        CharGt | StringGt => Ordering::is_gt,
+        CharGe | StringGe => Ordering::is_ge,
+        _ => return Err(arity()),
+    };
+    match primitive {
+        BooleanEq => ordered(
+            args,
+            |value| match value {
+                Value::Boolean(value) => Ok(value),
+                _ => Err(Error::new("expected a boolean")),
+            },
+            accept,
+        ),
+        SymbolEq => ordered(
+            args,
+            |value| match vm.object(value)? {
+                Object::Symbol(name) => Ok(name.as_str()),
+                _ => Err(Error::new("expected a symbol")),
+            },
+            accept,
+        ),
+        CharEq | CharLt | CharLe | CharGt | CharGe => ordered(
+            args,
+            |value| match value {
+                Value::Character(value) => Ok(value),
+                _ => Err(Error::new("expected a character")),
+            },
+            accept,
+        ),
+        _ => ordered(args, |value| text(vm, value), accept),
+    }
 }
 
 #[inline]
@@ -385,7 +449,7 @@ pub(crate) fn binary(vm: &mut Engine, p: Primitive, a: Value, b: Value) -> Resul
                 .rfold(b, |tail, value| vm.cons(value, tail))
         }
         RaiseError => return Err(Error::new(format!("{} {}", vm.write(a)?, vm.write(b)?))),
-        _ => return Err(arity()),
+        _ => return nonnumeric_order(vm, p, &[a, b]),
     })
 }
 
@@ -450,6 +514,6 @@ pub(crate) fn apply(vm: &mut Engine, p: Primitive, args: &[Value]) -> Result<Val
             Ok(vm.allocate(Object::Text(joined)))
         }
         RaiseError if !args.is_empty() => Err(Error::new(vm.write(args[0])?)),
-        _ => Err(arity()),
+        _ => nonnumeric_order(vm, p, args),
     }
 }

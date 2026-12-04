@@ -249,8 +249,9 @@ while Scheme exception handlers are absent. It reports a group's first reader,
 compiler, or runtime error and leaves later assertions in that group uncounted.
 The command returns a failing exit status for any incomplete or failing group.
 
-The first run passed 2 of 18 groups and stopped in 16. Of 122 assertions
-reached, 118 passed and 4 error checks were skipped. Primitive expression types
-and equivalence predicates completed. Other groups exposed gaps in local syntax,
-reader and numeric support, base procedures, ports, and exceptions. This is a
-partial coverage baseline. [Upstream tests](https://github.com/ashinn/chibi-scheme/blob/84def8060785de272ad7dbd31b03c7aad959869b/tests/r7rs-tests.scm)
+The first run passed 2 of 18 groups and 118 reached assertions. With the base
+comparison procedures, 4 groups passed and 14 stopped. Of 152 assertions
+reached, 148 passed and 4 error checks were skipped. Primitive expression types,
+equivalence predicates, booleans, and symbols completed. Case-insensitive
+character comparisons in `(scheme char)` are the next gap in the character
+group. [Upstream tests](https://github.com/ashinn/chibi-scheme/blob/84def8060785de272ad7dbd31b03c7aad959869b/tests/r7rs-tests.scm)
