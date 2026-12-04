@@ -137,6 +137,25 @@ continuations.
 
 ## Benchmarks
 
+### Long-lived Rust embedding
+
+```sh
+cargo build --release --example long_lived_embedding
+taskset -c 26 target/release/examples/long_lived_embedding 48 1024
+taskset -c 26 target/release/examples/long_lived_embedding 192 1024
+```
+
+The example loads and imports a source library once and checks each call
+against a Rust calculation. Scheme retains four counters, and each call
+converts a Rust slice and invokes a capturing Rust callback 24 times.
+The reported median and p95 describe group averages that include input
+conversion and the checked call. Source loading and collection are timed
+separately. Heap snapshots count occupied object slots, packed words, and
+reserved backing storage for the heap slots. Reserved storage excludes object
+payloads, bytecode, and host allocations.
+
+### Script-bench comparison
+
 The adapter builds against the adjacent `script-bench` crate. Both backends
 use its workload inputs, host callbacks, checksums, and timing harness.
 `SCRIPT_BENCH_ROOT` can point to another checkout.

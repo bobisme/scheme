@@ -65,6 +65,17 @@ impl Value {
 #[derive(Clone, Copy, Debug)]
 pub struct Procedure(Value, Option<Index>);
 
+/// A snapshot of Scheme heap slots and their backing storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapStats {
+    /// Object slots that are occupied, including objects awaiting collection.
+    pub occupied_objects: usize,
+    pub packed_words: usize,
+    /// Reserved bytes for object slots, generations, free slots and packed lists.
+    /// Excludes allocations owned by individual objects, executable code, and host storage.
+    pub reserved_slot_bytes: usize,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Operand {
     Register(Reg),
@@ -223,6 +234,22 @@ impl Engine {
     /// Cap instructions executed by each subsequent evaluation or call.
     pub fn set_instruction_limit(&mut self, limit: Option<u64>) {
         self.instruction_limit = limit;
+    }
+
+    /// Inspect heap occupancy between calls.
+    pub fn heap_stats(&self) -> HeapStats {
+        HeapStats {
+            occupied_objects: self
+                .objects
+                .iter()
+                .filter(|object| !matches!(object, Object::Vacant))
+                .count(),
+            packed_words: self.packed.len(),
+            reserved_slot_bytes: self.objects.capacity() * std::mem::size_of::<Object>()
+                + self.generations.capacity() * std::mem::size_of::<u32>()
+                + self.free_objects.capacity() * std::mem::size_of::<Index>()
+                + self.packed.capacity() * std::mem::size_of::<i64>(),
+        }
     }
 
     /// Reclaim unreachable heap objects. Include any values and procedures retained
