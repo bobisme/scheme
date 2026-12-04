@@ -65,6 +65,8 @@ embedding environment. `(scheme cxr)` exposes the implemented `caddr` and `caddd
 rest arguments.
 Bytevectors support immutable `#u8` literals, mutable copies, and UTF-8
 conversion. `make-bytevector` fills with zero when the fill byte is omitted.
+Lists support shallow copies of proper and improper lists, indexed mutation,
+and membership and association searches with Scheme comparators.
 
 Text and binary memory ports work with `parameterize` and `call-with-port`.
 Each engine starts with an empty textual input port and independent buffered

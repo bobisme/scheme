@@ -77,6 +77,7 @@ pub(crate) enum Instruction {
     PushParameters(Reg),
     Transfer,
     FinishStep,
+    AdvanceList(Reg, Reg),
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +90,12 @@ pub(crate) enum Builtin {
     MakeParameter,
     ParameterBody,
     CallWithPort,
+    Member,
+    Memq,
+    Memv,
+    Assoc,
+    Assq,
+    Assv,
     Transfer,
 }
 
@@ -103,6 +110,12 @@ impl Builtin {
             Primitive::MakeParameter => Self::MakeParameter,
             Primitive::ParameterBody => Self::ParameterBody,
             Primitive::CallWithPort => Self::CallWithPort,
+            Primitive::Member => Self::Member,
+            Primitive::Memq => Self::Memq,
+            Primitive::Memv => Self::Memv,
+            Primitive::Assoc => Self::Assoc,
+            Primitive::Assq => Self::Assq,
+            Primitive::Assv => Self::Assv,
             _ => return None,
         })
     }
@@ -116,7 +129,7 @@ impl Builtin {
             | Self::CallWithPort
             | Self::Transfer => 2,
             Self::Raise | Self::RaiseContinuable => 1,
-            Self::Error => unreachable!("error is rewritten to raise"),
+            _ => unreachable!("handled by its own function"),
         }
     }
 
@@ -198,6 +211,11 @@ impl Builtin {
                     Op::Return(2),
                 ],
             ),
+            Self::Member => return super::lists::search_function(false),
+            Self::Assoc => return super::lists::search_function(true),
+            Self::Memq | Self::Memv | Self::Assq | Self::Assv => {
+                unreachable!("rewritten to member or assoc")
+            }
             Self::Error => unreachable!("error is rewritten to raise"),
         };
         Function {
@@ -247,6 +265,30 @@ impl Engine {
             Builtin::CallWithPort if args.len() == 2 => {
                 self.port(args[0])?;
                 self.check_callable(args[1])?;
+            }
+            Builtin::Member
+            | Builtin::Memq
+            | Builtin::Memv
+            | Builtin::Assoc
+            | Builtin::Assq
+            | Builtin::Assv => {
+                let default = match builtin {
+                    Builtin::Memq | Builtin::Assq => Primitive::Eq,
+                    Builtin::Memv | Builtin::Assv => Primitive::Eqv,
+                    _ => Primitive::Equal,
+                };
+                match args.as_slice() {
+                    [_, _] => args.push(Value::Primitive(default)),
+                    [_, _, compare] if default == Primitive::Equal => {
+                        self.check_callable(*compare)?;
+                    }
+                    _ => return Err(crate::primitives::arity()),
+                }
+                args.push(args[1]);
+                builtin = match builtin {
+                    Builtin::Assoc | Builtin::Assq | Builtin::Assv => Builtin::Assoc,
+                    _ => Builtin::Member,
+                };
             }
             Builtin::MakeParameter => match args.as_slice() {
                 [_] => args.push(Value::Boolean(false)),
@@ -517,6 +559,13 @@ impl Engine {
                 if let Value::Object(reference) = self.registers[base + 3] {
                     self.dynamic.current = Some(reference);
                 }
+            }
+            Instruction::AdvanceList(cursor, fast) => {
+                let cursor = at(cursor);
+                let fast = at(fast);
+                let (_, next) = self.pair(self.registers[cursor])?;
+                self.registers[fast] = self.list_fast_cursor(next, self.registers[fast])?;
+                self.registers[cursor] = next;
             }
         }
         Ok(Effect::Continue)

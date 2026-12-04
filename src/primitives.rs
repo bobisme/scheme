@@ -43,6 +43,9 @@ primitives! {
     Cdar => "cdar", Cddr => "cddr", Caddr => "caddr", Cadddr => "cadddr",
     SetCar => "set-car!", SetCdr => "set-cdr!", List => "list", Length => "length",
     Reverse => "reverse", Append => "append", ListRef => "list-ref", ListTail => "list-tail",
+    MakeList => "make-list", ListSet => "list-set!", ListCopy => "list-copy",
+    Member => "member", Memq => "memq", Memv => "memv",
+    Assoc => "assoc", Assq => "assq", Assv => "assv",
     Vector => "vector", IsVector => "vector?", MakeVector => "make-vector",
     VectorRef => "vector-ref", VectorSet => "vector-set!", VectorLength => "vector-length",
     VectorToList => "vector->list", ListToVector => "list->vector",
@@ -317,6 +320,13 @@ pub(crate) fn list_parts(vm: &Engine, mut value: Value) -> Result<Vec<Value>> {
     Ok(items)
 }
 
+fn list_tail(vm: &Engine, mut list: Value, offset: Value) -> Result<Value> {
+    for _ in 0..index(offset)? {
+        list = pair(vm, list)?.1;
+    }
+    Ok(list)
+}
+
 fn equal(vm: &Engine, a: Value, b: Value) -> Result<Value> {
     let mut pending = vec![(a, b)];
     let mut seen = std::collections::HashSet::new();
@@ -399,6 +409,8 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
         Caddr => pair(vm, pair(vm, pair(vm, a)?.1)?.1)?.0,
         Cadddr => pair(vm, pair(vm, pair(vm, pair(vm, a)?.1)?.1)?.1)?.0,
         List => vm.cons(a, Value::Nil),
+        MakeList => vm.make_list(index(a)?, Value::Unspecified)?,
+        ListCopy => vm.copy_list(a)?,
         Length => Value::Integer(list_parts(vm, a)?.len() as i64),
         Reverse => {
             let values = list_parts(vm, a)?;
@@ -449,17 +461,9 @@ pub(crate) fn binary(vm: &mut Engine, p: Primitive, a: Value, b: Value) -> Resul
         Cons => vm.cons(a, b),
         SetCar | SetCdr => return vm.set_pair(a, b, p == SetCar),
         List => vm.list([a, b].into_iter()),
-        ListRef | ListTail => {
-            let mut value = a;
-            for _ in 0..index(b)? {
-                value = pair(vm, value)?.1;
-            }
-            if p == ListRef {
-                pair(vm, value)?.0
-            } else {
-                value
-            }
-        }
+        MakeList => vm.make_list(index(a)?, b)?,
+        ListTail => list_tail(vm, a, b)?,
+        ListRef => pair(vm, list_tail(vm, a, b)?)?.0,
         MakeVector => {
             let size = index(a)?;
             let mut values = Vec::new();
@@ -516,6 +520,9 @@ pub(crate) fn apply(vm: &mut Engine, p: Primitive, args: &[Value]) -> Result<Val
         [a] => return unary(vm, p, *a),
         [a, b] => return binary(vm, p, *a, *b),
         [a, b, c] if p == VectorSet => return vector_set(vm, *a, *b, *c),
+        [list, offset, value] if p == ListSet => {
+            return vm.set_pair(list_tail(vm, *list, *offset)?, *value, true);
+        }
         _ => {}
     }
     match p {
