@@ -509,6 +509,58 @@ mod tests {
     use crate::primitives;
 
     #[test]
+    fn independent_tail_arguments_write_directly_to_parameter_lanes() {
+        let mut vm = Engine::new();
+        vm.eval(
+            "(define (run n x y)
+               (if (zero? n)
+                   (+ x y)
+                   (let* ((next-x (+ x 7))
+                          (next-y (- y 3)))
+                     (run (- n 1) next-x next-y))))",
+        )
+        .unwrap();
+        let run = vm.procedure("run").unwrap();
+        let args = [Value::Integer(12), Value::Integer(1), Value::Integer(2)];
+        assert_eq!(vm.call(run, &args).unwrap(), Value::Integer(51));
+        let plan = vm
+            .functions
+            .iter()
+            .find_map(|function| function.typed.as_ref()?.plan.as_ref())
+            .unwrap();
+        assert!(plan.trace.is_some());
+        assert!(plan.code.iter().any(|op| op.code == Code::TailZero));
+    }
+
+    #[test]
+    fn tail_arguments_keep_old_parameters_until_their_last_use() {
+        for args in ["(+ y 3) (+ x 7)", "(if (< n 3) y x) (+ x y)", "y x"] {
+            let source = format!(
+                "(define (run n x y)
+                   (if (zero? n)
+                       (+ (* x 1000) y)
+                       (run (- n 1) {args})))"
+            );
+            let mut vm = Engine::new();
+            vm.eval(&source).unwrap();
+            let run = vm.procedure("run").unwrap();
+            for n in [0, 1, 2, 7, 21] {
+                let inputs = [Value::Integer(n), Value::Integer(3), Value::Integer(-2)];
+                vm.set_instruction_limit(None);
+                let optimized = vm.call(run, &inputs).unwrap();
+                assert!(vm.functions.iter().any(|function| {
+                    function
+                        .typed
+                        .as_ref()
+                        .is_some_and(|candidate| candidate.plan.is_some())
+                }));
+                vm.set_instruction_limit(Some(10_000));
+                assert_eq!(optimized, vm.call(run, &inputs).unwrap(), "{args}, n={n}");
+            }
+        }
+    }
+
+    #[test]
     fn loop_trace_can_follow_either_branch_edge() {
         for body in [
             "(if (zero? i) total (go (- i 1) (+ total i)))",

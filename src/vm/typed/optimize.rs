@@ -67,6 +67,14 @@ impl Candidate {
             }
             op.for_each_read(self.arity, |r| reads[usize::from(r)] += 1);
         }
+        // Forwarding can leave dead copies that still count as consumers.
+        for (pc, op) in code.iter().copied().enumerate().rev() {
+            if op.code == Code::Move && op.out >= self.arity && reads[usize::from(op.out)] == 0 {
+                deleted[pc] = true;
+                reads[usize::from(op.a)] -= 1;
+            }
+        }
+        coalesce_tail_arguments(&mut code, &targets, &deleted, &mut reads, self.arity);
 
         let mut divisors = Vec::new();
         for pc in 0..code.len() {
@@ -74,10 +82,6 @@ impl Candidate {
                 continue;
             }
             let op = code[pc];
-            if op.code == Code::Move && reads[usize::from(op.out)] == 0 && op.out >= self.arity {
-                deleted[pc] = true;
-                continue;
-            }
             let next = code.get(pc + 1).copied().filter(|_| !targets[pc + 1]);
             if let Some(next) = next {
                 if let Some(relation) = relation_code(op.code)
@@ -268,6 +272,72 @@ impl Candidate {
             vector_writes,
             pairs,
         }
+    }
+}
+
+// Write a tail argument straight into its parameter lane when the temporary
+// has exactly one consumer and the old parameter is dead along the suffix.
+fn coalesce_tail_arguments(
+    code: &mut [Inst],
+    targets: &[bool],
+    deleted: &[bool],
+    reads: &mut [usize; LANES],
+    arity: u8,
+) {
+    for pc in 0..code.len() {
+        let tail = code[pc];
+        let mut args = match tail.code {
+            Code::TailOne => [tail.a, 1, 2],
+            Code::TailTwo => [tail.a, tail.b, 2],
+            Code::TailThree => [tail.a, tail.b, tail.extra as u8],
+            _ => continue,
+        };
+        if targets[pc] {
+            continue;
+        }
+        for parameter in 0..arity {
+            let index = usize::from(parameter);
+            let argument = args[index];
+            if argument < arity || reads[usize::from(argument)] != 1 || args.contains(&parameter) {
+                continue;
+            }
+            for (pos, op) in code[..pc].iter_mut().enumerate().rev() {
+                if deleted[pos] {
+                    if targets[pos] {
+                        break;
+                    }
+                    continue;
+                }
+                if !op.writes_output() {
+                    break;
+                }
+                if op.out == argument {
+                    op.out = parameter;
+                    reads[usize::from(argument)] -= 1;
+                    reads[index] += 1;
+                    args[index] = parameter;
+                    break;
+                }
+                let mut reads_parameter = false;
+                op.for_each_read(arity, |input| reads_parameter |= input == parameter);
+                if reads_parameter || op.out == parameter || targets[pos] {
+                    break;
+                }
+            }
+        }
+        let kind = if args[2] != 2 {
+            Code::TailThree
+        } else if args[1] != 1 {
+            Code::TailTwo
+        } else if args[0] != 0 {
+            Code::TailOne
+        } else {
+            Code::TailZero
+        };
+        code[pc] = Inst {
+            extra: u32::from(args[2]),
+            ..Inst::new(kind, 0, args[0], args[1])
+        };
     }
 }
 
