@@ -94,11 +94,13 @@ struct Counts {
     passed: usize,
     failed: usize,
     active: Option<Value>,
+    failed_expressions: Vec<Value>,
 }
 
 struct Report {
     counts: Counts,
     details: Option<String>,
+    failures: Vec<String>,
 }
 
 fn run_group(source: &str) -> scheme::Result<Report> {
@@ -122,6 +124,9 @@ fn run_group(source: &str) -> scheme::Result<Report> {
             counts.passed += 1;
         } else {
             counts.failed += 1;
+            if let Some(expression) = counts.active {
+                counts.failed_expressions.push(expression);
+            }
         }
         counts.active = None;
         Ok(Value::Unspecified)
@@ -145,7 +150,16 @@ fn run_group(source: &str) -> scheme::Result<Report> {
             error.to_string()
         }
     });
-    Ok(Report { counts, details })
+    let failures = counts
+        .failed_expressions
+        .iter()
+        .filter_map(|&expression| engine.write(expression).ok())
+        .collect();
+    Ok(Report {
+        counts,
+        details,
+        failures,
+    })
 }
 
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
@@ -161,7 +175,11 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let (mut totals, mut stopped) = (Counts::default(), 0);
     let mut complete = 0;
     for group in &groups {
-        let Report { counts, details } = run_group(group.source)?;
+        let Report {
+            counts,
+            details,
+            failures,
+        } = run_group(group.source)?;
         totals.passed += counts.passed;
         totals.failed += counts.failed;
         print!(
@@ -178,6 +196,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 println!(" [passed]");
             }
             None => println!(" [finished with gaps]"),
+        }
+        for expression in failures {
+            println!("  failed assertion in {expression}");
         }
     }
     println!(
@@ -209,7 +230,11 @@ mod tests {
 
     #[test]
     fn harness_distinguishes_signaled_errors_and_missed_assertions() {
-        let Report { counts, details } = run_group(
+        let Report {
+            counts,
+            details,
+            failures,
+        } = run_group(
             "(test 42 42) (test 42 43)
              (test-error (error \"expected\")) (test-error 42)
              (test-error \"typed\" error-object? (car '()))
@@ -218,6 +243,7 @@ mod tests {
         .unwrap();
         assert!(details.is_none());
         assert_eq!((counts.passed, counts.failed), (3, 3));
+        assert_eq!(failures, ["43", "42", "(error \"expected\")"]);
     }
 
     #[test]

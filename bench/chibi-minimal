@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Run all applicable checks from the pinned Chibi fixture."""
+
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+import tempfile
+
+UPSTREAM_SHA256 = "1d712e27d81f7a04c2efefb004d786db512c4855bc6028100990501564810be5"
+
+# Inclusive, one-based ranges in the verified upstream file.
+OMISSIONS = [
+    (182, 202, "The combined means case needs (scheme inexact) and exact fractions"),
+    (215, 233, "Exact operands or results exceed 64 bits"),
+    (277, 329, "Optional (scheme lazy)"),
+    (763, 763, "Non-real complex literal"),
+    (766, 767, "Complex literal notation"),
+    (777, 777, "Complex literal notation"),
+    (789, 809, "Optional (scheme inexact) predicates and complex comparison"),
+    (834, 839, "Wide exact operands"),
+    (853, 857, "Requires an exact representation of a fractional real"),
+    (861, 861, "Complex literal notation"),
+    (915, 915, "Non-real complex operands"),
+    (926, 929, "Exact fractions"),
+    (964, 965, "Exact fractions"),
+    (982, 982, "Expects the rounded fraction to remain exact"),
+    (984, 985, "Expects the rounded fraction to remain exact"),
+    (987, 987, "Expects the rounded fraction to remain exact"),
+    (989, 989, "Requires an exact fraction from exact"),
+    (992, 1025, "Optional (scheme inexact) transcendental operations"),
+    (1031, 1034, "Optional (scheme inexact) square root and complex values"),
+    (1047, 1057, "Optional (scheme complex)"),
+    (1169, 1169, "Optional (scheme char) comparator"),
+    (1247, 1296, "Optional (scheme char) comparisons and classification"),
+    (1301, 1313, "Optional (scheme char) folding"),
+    (1375, 1441, "Optional (scheme char) case conversion and comparisons"),
+    (1515, 1519, "Optional (scheme inexact) acos"),
+    (1701, 1701, "Optional (scheme char) char-foldcase"),
+    (1708, 1712, "Optional (scheme char) character conversion"),
+    (1827, 1828, "Optional (scheme file) open-input-file"),
+    (1959, 1974, "Optional evaluation libraries, including (scheme eval) and (scheme r5rs)"),
+    (2382, 2382, "Explicit exact fractional literal"),
+    (2389, 2422, "Complex numeric syntax"),
+    (2459, 2460, "Complex numeric syntax"),
+    (2506, 2518, "Optional (scheme process-context)"),
+    (2520, 2523, "Optional (scheme time)"),
+    (2528, 2533, "Optional (scheme file) filesystem operations"),
+]
+
+REPLACEMENTS = [
+    (1951, 1951, "Use a base arithmetic expression in the nested guard case", "       (square 8)\n"),
+    (2381, 2381, "Read an unrepresentable exact fraction as inexact", '(test-numeric-syntax "1/2" 0.5 "0.5")\n'),
+    (2384, 2384, "Read an unrepresentable exact fraction as inexact", '(test-numeric-syntax "-1/2" -0.5 "-0.5")\n'),
+    (2453, 2456, "Read unrepresentable exact fractions with radices as inexact", '''(test-numeric-syntax "#x11/2" 8.5 "8.5")
+(test-numeric-syntax "#d11/2" 5.5 "5.5")
+(test-numeric-syntax "#o11/2" 4.5 "4.5")
+(test-numeric-syntax "#b11/10" 1.5 "1.5")
+'''),
+    (2465, 2465, "Accept a valid hexadecimal fraction in the inexact profile",
+     '(test 4644195386130300.0 (string->number "#x4000000000000001/3e1"))\n'),
+    (2467, 2482, "Check numeric round trips without prescribing decimal spelling", '''(define-syntax test-precision
+  (syntax-rules ()
+    ((_ decimal alternates ...)
+     (let* ((number (string->number decimal))
+            (rendered (number->string number)))
+       (test-assert (and (number? number)
+                         (eqv? number (string->number rendered))))))))
+'''),
+]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("upstream", type=Path)
+    options = parser.parse_args()
+    source = options.upstream.read_bytes()
+    if hashlib.sha256(source).hexdigest() != UPSTREAM_SHA256:
+        parser.error("the minimal profile requires the pinned upstream fixture")
+
+    lines = source.decode().splitlines(keepends=True)
+    changes = sorted([(*case, "") for case in OMISSIONS] + REPLACEMENTS)
+    previous = 0
+    for first, last, reason, replacement in changes:
+        assert previous < first <= last <= len(lines)
+        previous = last
+        print(f"{'Adapt' if replacement else 'Omit'} upstream lines {first}-{last} — {reason}")
+    print(flush=True)
+    for first, last, _, replacement in reversed(changes):
+        lines[first - 1:last] = [replacement]
+
+    project = Path(__file__).resolve().parent.parent
+    with tempfile.TemporaryDirectory(prefix="scheme-chibi-minimal-") as directory:
+        fixture = Path(directory) / "r7rs-tests.scm"
+        fixture.write_text("".join(lines))
+        return subprocess.run(
+            ["cargo", "run", "--release", "--example", "chibi_r7rs", "--", fixture],
+            cwd=project,
+        ).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

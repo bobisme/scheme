@@ -93,15 +93,18 @@ Source loading and `read` share reader directives, character names, and
 string escapes. `#!fold-case` uses Unicode 17.0 case folding for unquoted
 identifiers. The folding data is covered by [the Unicode license](LICENSE-UNICODE).
 
-Full R7RS-small conformance remains open. Remaining work includes standard
-library coverage and whole-suite conformance testing. The numeric profile uses
-checked 64-bit exact integers and binary64 inexact reals. Division returns an
-inexact real when its exact
-result is fractional. Plain fractional literals also read as inexact. An
+The minimal profile provides all 238 exports of `(scheme base)`, along with
+`(scheme case-lambda)`, `(scheme cxr)`, `(scheme read)`, and `(scheme write)`.
+The numeric profile uses checked 64-bit exact integers and binary64 inexact
+reals. Division returns an inexact real when its exact result is fractional.
+Plain fractional literals also read as inexact. An
 explicit exact fractional literal, an exact conversion of a fractional
-real, a non-real complex literal, and an out-of-range exact integer report
-an implementation restriction. Code and interned symbols remain resident for the life of
-the engine. An optional instruction limit bounds VM dispatches per entry.
+real, complex literal notation, and an out-of-range exact integer report
+an implementation restriction. This follows the numeric implementation
+restrictions in section 6.2.3 of the [R7RS-small report](https://standards.scheme.org/corrected-r7rs/r7rs-Z-H-8.html).
+
+Code and interned symbols remain resident for the life of the engine.
+An optional instruction limit bounds VM dispatches per entry.
 The budget includes Scheme hooks and handlers. Exhaustion reports an error
 to Rust and discards the active dynamic context. Individual primitives and
 host callbacks run within a single dispatch.
@@ -156,6 +159,7 @@ conversion and the checked call. Source loading and collection are timed
 separately. Heap snapshots count occupied object slots, packed words, and
 reserved backing storage for the heap slots. Reserved storage excludes object
 payloads, bytecode, and host allocations.
+The packed-list arena clears when collection finds no reachable packed value.
 
 On a Ryzen Threadripper 9970X pinned to CPU 26, three paired runs at each
 length measured the following median results after adding slot reuse.
@@ -175,18 +179,72 @@ The adapter builds against the adjacent `script-bench` crate. Both backends
 use its workload inputs, host callbacks, checksums, and timing harness.
 `SCRIPT_BENCH_ROOT` can point to another checkout.
 
+#### Runtime-loaded qualification
+
+On a Ryzen Threadripper 9970X pinned to CPU 26, revision `3dfba5d` led all ten
+peer adapters on cold and warm medians for every published workload. The
+unmodified harness checked every workload's result. Each adapter loaded
+source through its ordinary execution path. The Chez and Guile adapters use
+process isolation for cold calls.
+
+The table reports the median of the round medians in microseconds per call.
+The p95 column gives this engine's median round p95 for cold and warm calls.
+
+| Workload | Cold median | Closest cold peer | Warm median | Closest warm peer | Cold / warm p95 |
+| --- | ---: | --- | ---: | --- | ---: |
+| Dispatch | 1.282 | Starlark 5.328 | 0.01884 | Starlark 0.03131 | 1.883 / 0.01928 |
+| Arithmetic | 54.511 | Lua 113.431 | 48.921 | Lua 91.494 | 58.848 / 51.551 |
+| Histogram | 46.229 | LuaJIT 70.686 | 30.166 | LuaJIT 33.687 | 51.948 / 31.149 |
+| Host calls | 24.156 | Starlark 108.183 | 17.822 | Chez 27.009 | 25.838 / 19.068 |
+
+The comparison used nine rotated rounds with 25 samples per mode and workload
+and 16 warmup batches. Stak ran in three of those rounds with five samples each.
+The cold histogram median ranged from 45.258 to 83.465 µs and led in eight of
+nine rounds. The other published median comparisons led in all nine rounds.
+Scheme also led on all eight median round p95 comparisons. Histogram p95
+led in eight cold rounds and seven warm rounds. The raw records include
+individual sample times and runtime versions.
+[Raw published runs](bench/results-2026-12-04-published.jsonl) ·
+[Build and machine metadata](bench/results-2026-12-04-metadata.json)
+
+#### Shared-source Scheme variants
+
+The portable variants change the code structure while preserving the published
+inputs and expected outputs. Scheme, Chez, Guile, Steel, and Stak ran the same
+source through their ordinary loaders using the published round schedule.
+Scheme led every cold and warm median and p95 in all nine rounds against the
+peers present in each round. The table uses microseconds per call.
+
+| Workload | Cold median | Warm median | Closest warm peer (Chez) | Cold / warm p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Dispatch | 2.394 | 0.06012 | 0.07538 | 2.815 / 0.06264 |
+| Arithmetic | 68.382 | 58.906 | 88.026 | 71.647 / 60.371 |
+| Histogram | 62.674 | 44.552 | 52.077 | 67.171 / 45.179 |
+| Host calls | 26.259 | 18.365 | 27.291 | 28.293 / 18.908 |
+
+In a histogram-only replay, the warm medians were 44.651 µs before typed
+argument coalescing, 44.102 µs immediately after, and 44.682 µs in the final
+build. A separate replay of all four variants put the final warm histogram
+within 1.6% of the pre-coalescing build on CPUs 26 and 28. The same replay
+measured final warm arithmetic at 64.420 and 66.688 µs, respectively, about
+5–8% slower than the immediate post-coalescing build. Cycle profiles located
+about 98% of arithmetic samples in the same typed trace function. Its
+address-normalized instructions matched, the function moved in the binary,
+and retired instruction totals were within 0.02%. The measured cycle cost
+still rose by about 6% in the counter runs.
+[Variant runs](bench/results-2026-12-04-variants.jsonl) ·
+[Three-build replays and counters](bench/results-2026-12-04-history.jsonl) ·
+[Shared sources](bench/variants)
+
+Run the comparisons locally with your chosen logical CPU. The archived files
+record each round and sample count from the qualification run.
+
 ```sh
-./bench/compare 8
-./bench/compare-variants 8
-taskset -c 8 ./bench/run-native published bench --samples 25 --warmup-batches 16
-taskset -c 8 ./bench/run-native variants bench --samples 25 --warmup-batches 16
+./bench/compare 26
+./bench/compare-variants 26 --rounds 9
+./bench/compare-variants 26 --engines stak --samples 5
 ./bench/run score transfer-ledger ../script-bench/workloads/scheme/transfer-ledger.scm
 ```
-
-The [portable variants](bench/variants) change the code structure while preserving
-the inputs and expected outputs of the published suite. Every Scheme adapter
-gets the same variant source through a temporary copy of the harness. The other
-languages use their published sources.
 
 The published cold measurement includes runtime creation, source loading and
 the first checked call. Native preparation includes source-to-Rust emission
@@ -270,6 +328,11 @@ reported separately from the timings below.
 The bytecode engine led the published cold dispatch and host-call medians.
 The prepared backend led the four warm medians and warm p95 comparisons.
 
+```sh
+taskset -c 26 ./bench/run-native published bench --samples 25 --warmup-batches 16
+taskset -c 26 ./bench/run-native variants bench --samples 25 --warmup-batches 16
+```
+
 **Portable Scheme variants.** Compared against Chez, Guile, and Steel using
 the same Scheme source for every implementation.
 
@@ -292,16 +355,15 @@ The Rust tests exercise tail calls, shared closure state, repeated continuation
 invocation, macro bindings, multiple values, heap collection, mutable packed
 lists, and agreement between optimized and interpreted loops. They also check
 flonum fallback and that overflow or an invalid vector index preserves effects
-already performed by typed bytecode. The benchmark
-grader passed all 27 held-back cases for the reference transfer ledger and all
-513 cases for 19 archived Scheme ledger submissions previously accepted by the
-existing Scheme adapters. The trace update passed the 27 reference cases and
-270 held-back cases from ten accepted archived submissions. Before timing,
-the prepared runner compared outputs
-and callback traces against the bytecode engine on 109 additional cases per
-suite.
+already performed by typed bytecode. Final qualification passed all 297
+held-back cases across the reference transfer ledger and ten archived Scheme
+submissions. All four peer Scheme adapters had previously accepted those ten
+submissions. An earlier run passed 513 held-back cases for 19 archived
+submissions. The prepared runner also compared outputs and callback traces
+against the bytecode engine on 109 additional cases per suite.
+[Final held-back scores](bench/results-2026-12-04-scores.jsonl)
 
-### Chibi R7RS baseline
+### Chibi R7RS checks
 
 Run the upstream test groups from Chibi commit
 `84def8060785de272ad7dbd31b03c7aad959869b`.
@@ -310,6 +372,7 @@ Run the upstream test groups from Chibi commit
 curl -fsSL -o /tmp/chibi-r7rs-tests.scm \
   https://raw.githubusercontent.com/ashinn/chibi-scheme/84def8060785de272ad7dbd31b03c7aad959869b/tests/r7rs-tests.scm
 cargo run --release --example chibi_r7rs -- /tmp/chibi-r7rs-tests.scm
+./bench/chibi-minimal /tmp/chibi-r7rs-tests.scm
 ```
 
 The upstream file has SHA-256
@@ -317,14 +380,15 @@ The upstream file has SHA-256
 The runner evaluates each group body from source in a fresh engine with an
 instruction limit. It supplies a small assertion library in the embedding
 environment, uses `equal?` for comparisons, and runs error assertions with
-Scheme exception handlers. It reports a group's first reader, compiler, or
-unhandled runtime error and leaves later assertions in that group uncounted.
-The command returns a failing exit status for any incomplete or failing group.
+Scheme exception handlers. The upstream run reports the first stop in each
+group and leaves later assertions uncounted.
 
-The run after adding in-memory ports passed all 295 assertions it reached,
-including 59 input and output assertions.
-Seven of 18 groups completed and 11 stopped. The completed groups cover primitive
-expression types, macros, program structure, equivalence predicates, booleans,
-symbols, and bytevectors. The exceptions group passed four assertions and stopped at
-`file-error?`.
+The unmodified suite passed 553 of 555 reached assertions across 7 complete
+groups out of 18. The two reached failures expected a file operation and an
+exact fractional representation. The pinned minimal profile ran 947
+assertions across all 17 applicable groups and passed all of them. The profile
+command verifies the upstream digest and prints each excluded or adapted
+source range before execution. It accounts for omitted standard libraries
+under section 1.3.1, numeric restrictions under section 6.2.3, and permitted
+numeric output spelling under section 6.2.7.
 [Upstream tests](https://github.com/ashinn/chibi-scheme/blob/84def8060785de272ad7dbd31b03c7aad959869b/tests/r7rs-tests.scm)
