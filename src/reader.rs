@@ -6,6 +6,16 @@ use crate::{
     numbers::{self, Number},
 };
 
+pub(crate) const UNEXPECTED_CLOSE_PAREN: &str = "unexpected ')'";
+pub(crate) const UNCLOSED_LIST: &str = "unterminated list (expected ')')";
+pub(crate) const UNCLOSED_VECTOR: &str = "unterminated vector (expected ')')";
+pub(crate) const UNCLOSED_BYTEVECTOR: &str = "unterminated bytevector (expected ')')";
+pub(crate) const UNCLOSED_TEXT: &str = "unterminated string or identifier";
+pub(crate) const UNCLOSED_BLOCK_COMMENT: &str = "unterminated block comment (expected '|#')";
+pub(crate) const INVALID_ESCAPE: &str = "invalid escape";
+pub(crate) const UNCLOSED_HEX_ESCAPE: &str = "unterminated hex escape";
+pub(crate) const INVALID_HEX_ESCAPE: &str = "invalid hex escape";
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Datum {
     Name(String),
@@ -242,9 +252,7 @@ impl Reader<'_> {
                     } else if self.eat("|#") {
                         level -= 1;
                     } else if self.next().is_none() {
-                        return Err(
-                            self.error_at(start, "unterminated block comment (expected '|#')")
-                        );
+                        return Err(self.error_at(start, UNCLOSED_BLOCK_COMMENT));
                     }
                 }
             } else if self.eat("#;") {
@@ -323,7 +331,7 @@ impl Reader<'_> {
             return Err(self.error_at(start, "NUL in identifier"));
         }
         match token {
-            "" if start.starts_with(')') => Err(self.error_at(start, "unexpected ')'")),
+            "" if start.starts_with(')') => Err(self.error_at(start, UNEXPECTED_CLOSE_PAREN)),
             "" | "." => Err(self.error_at(start, "expected a datum")),
             _ if token.eq_ignore_ascii_case("#t") || token.eq_ignore_ascii_case("#true") => {
                 Ok(Datum::Bool(true))
@@ -436,6 +444,9 @@ impl Reader<'_> {
                 let tail = self.datum(depth + 1)?;
                 self.skip(depth)?;
                 if !self.eat(")") {
+                    if self.rest.is_empty() {
+                        return Err(self.error_at(start, UNCLOSED_LIST));
+                    }
                     return Err(Error::new("expected ')' after dotted tail"));
                 }
                 return Ok(Datum::List(items, Some(Box::new(tail))));
@@ -443,9 +454,9 @@ impl Reader<'_> {
             items.push(self.datum(depth + 1)?);
         }
         let message = if vector {
-            "unterminated vector (expected ')')"
+            UNCLOSED_VECTOR
         } else {
-            "unterminated list (expected ')')"
+            UNCLOSED_LIST
         };
         Err(self.error_at(start, message))
     }
@@ -464,7 +475,7 @@ impl Reader<'_> {
                 u8::try_from(value).map_err(|_| self.error_at(element, "byte out of range"))?,
             );
         }
-        Err(self.error_at(start, "unterminated bytevector (expected ')')"))
+        Err(self.error_at(start, UNCLOSED_BYTEVECTOR))
     }
 
     fn token(&mut self) -> &str {
@@ -500,15 +511,15 @@ impl Reader<'_> {
                     let (hex, rest) = self
                         .rest
                         .split_once(';')
-                        .ok_or_else(|| Error::new("unterminated hex escape"))?;
+                        .ok_or_else(|| self.error_at(escape, UNCLOSED_HEX_ESCAPE))?;
                     self.rest = rest;
-                    hex_character(hex)?
+                    hex_character(hex).map_err(|error| self.locate(error, escape))?
                 }
-                _ => return Err(self.error_at(escape, "invalid escape")),
+                _ => return Err(self.error_at(escape, INVALID_ESCAPE)),
             };
             text.push(escaped);
         }
-        Err(self.error_at(start, "unterminated string or identifier"))
+        Err(self.error_at(start, UNCLOSED_TEXT))
     }
 
     fn continue_string(&mut self, first: char) -> Result<()> {
@@ -532,7 +543,7 @@ impl Reader<'_> {
 
 fn hex_character(hex: &str) -> Result<char> {
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::new("invalid hex escape"));
+        return Err(Error::new(INVALID_HEX_ESCAPE));
     }
     u32::from_str_radix(hex, 16)
         .ok()

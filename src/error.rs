@@ -27,6 +27,32 @@ pub struct SourceLocation {
     pub column: usize,
 }
 
+impl SourceLocation {
+    #[inline]
+    pub(crate) fn at(source: &str, byte_offset: usize) -> Self {
+        let mut line = 1;
+        let mut column = 1;
+        let mut chars = source[..byte_offset].chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' | '\n' => {
+                    if ch == '\r' {
+                        chars.next_if_eq(&'\n');
+                    }
+                    line += 1;
+                    column = 1;
+                }
+                _ => column += 1,
+            }
+        }
+        Self {
+            byte_offset,
+            line,
+            column,
+        }
+    }
+}
+
 /// An error raised while reading, compiling, or running Scheme.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(Box<Diagnostic>);
@@ -93,26 +119,7 @@ impl Error {
     #[cold]
     pub(crate) fn at(mut self, source: &str, byte_offset: usize) -> Self {
         if self.0.location.is_none() {
-            let mut line = 1;
-            let mut column = 1;
-            let mut chars = source[..byte_offset].chars().peekable();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '\r' | '\n' => {
-                        if ch == '\r' {
-                            chars.next_if_eq(&'\n');
-                        }
-                        line += 1;
-                        column = 1;
-                    }
-                    _ => column += 1,
-                }
-            }
-            self.0.location = Some(SourceLocation {
-                byte_offset,
-                line,
-                column,
-            });
+            self.0.location = Some(SourceLocation::at(source, byte_offset));
         }
         self
     }

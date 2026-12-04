@@ -1,9 +1,9 @@
 use std::{
     io::Write,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 
-use scheme::{Engine, Error, ErrorKind, SourceLocation, Value};
+use scheme::{Engine, Error, ErrorKind, ReadErrorCode, SourceLocation, Value, check_syntax};
 
 #[test]
 fn reader_errors_use_byte_offsets_and_character_columns() {
@@ -119,10 +119,10 @@ fn hosts_can_distinguish_error_kinds_without_parsing_the_message() {
     assert_eq!(vm.eval("(+ 1 2)").unwrap(), Value::Integer(3));
 }
 
-#[test]
-fn cli_prints_input_position_to_stderr() {
+fn cli_with_input(args: &[&str], source: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_scheme"))
-        .arg("-")
+        .args(args)
+        .env_remove("FORMAT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -132,13 +132,107 @@ fn cli_prints_input_position_to_stderr() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"; heading\n(+ 1 2\n")
+        .write_all(source.as_bytes())
         .unwrap();
-    let output = child.wait_with_output().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn cli_prints_input_position_to_stderr() {
+    let output = cli_with_input(&["-"], "; heading\n(+ 1 2\n");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
         "scheme: <stdin>:2:1: unterminated list (expected ')')\n"
     );
+}
+
+#[test]
+fn reader_check_handles_comments_and_quoted_delimiters() {
+    check_syntax(
+        "#| ( ignored #| ); |# |#\n\
+         #; '(discarded #\\( \"(\")\n\
+         (import (unavailable library))\n\
+         (error \"this is read, never evaluated\")\n\
+         (list #\\) '|open(quote|)",
+    )
+    .unwrap();
+}
+
+#[test]
+fn unclosed_diagnostics_point_to_the_open_form_and_end_of_input() {
+    for (input, code, closer) in [
+        ("#(", ReadErrorCode::UnclosedVector, ")"),
+        ("#u8(", ReadErrorCode::UnclosedBytevector, ")"),
+        ("(1 . 2", ReadErrorCode::UnclosedList, ")"),
+        ("\"open", ReadErrorCode::UnclosedString, "\""),
+        ("|open", ReadErrorCode::UnclosedIdentifier, "|"),
+        ("#| open", ReadErrorCode::UnclosedBlockComment, "|#"),
+    ] {
+        let source = format!("λ\r\n  {input}\r\n");
+        let error = check_syntax(&source).unwrap_err();
+        assert_eq!(error.code(), code, "{source:?}");
+        assert_eq!(code.expected_closer(), Some(closer));
+        assert_eq!(
+            error.location(),
+            Some(SourceLocation {
+                byte_offset: 6,
+                line: 2,
+                column: 3,
+            })
+        );
+        assert_eq!(
+            error.end_of_input(),
+            Some(SourceLocation {
+                byte_offset: source.len(),
+                line: 3,
+                column: 1,
+            })
+        );
+    }
+}
+
+#[test]
+fn check_json_keeps_valid_results_and_diagnostics_on_separate_streams() {
+    let valid = cli_with_input(
+        &["check", "--format", "json", "-"],
+        "(error \"do not execute\")",
+    );
+    assert!(valid.status.success());
+    assert!(valid.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(valid.stdout).unwrap().trim(),
+        r#"{"valid":true,"diagnostics":[],"advice":[]}"#
+    );
+
+    let invalid = cli_with_input(&["check", "--json", "-"], "\n(list \"λ\"\n");
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(invalid.stderr).unwrap().trim(),
+        concat!(
+            r#"{"valid":false,"diagnostics":[{"source":"<stdin>","code":"unclosed-list","#,
+            r#""message":"unterminated list (expected ')')","location":{"byte_offset":1,"line":2,"column":1},"#,
+            r#""excerpt":"(list \"λ\"","expected_closer":")","end_of_input":{"byte_offset":12,"line":3,"column":1},"#,
+            r#""last_line_excerpt":"(list \"λ\""}],"advice":[]}"#,
+        ),
+    );
+}
+
+#[test]
+fn unexpected_closing_parenthesis_has_its_own_code() {
+    let error = check_syntax("(list 1))").unwrap_err();
+    assert_eq!(error.code(), ReadErrorCode::UnexpectedCloseParen);
+    assert_eq!(error.location().unwrap().byte_offset, 8);
+    assert_eq!(error.end_of_input(), None);
+}
+
+#[test]
+fn invalid_escape_codes_cover_simple_and_hex_escapes() {
+    for source in [r#""\q""#, r#""\xQQ;""#] {
+        let error = check_syntax(source).unwrap_err();
+        assert_eq!(error.code(), ReadErrorCode::InvalidEscape);
+        assert_eq!(error.location().unwrap().column, 3);
+    }
 }

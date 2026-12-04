@@ -36,6 +36,25 @@ Use `Engine::eval_named` with a filename or a display name. The returned
 line and character column. An error in included source identifies that
 source. The CLI prints the same diagnostic to stderr and exits with status 1.
 
+### Check source before running it
+
+`scheme check` uses the same reader as evaluation. In Rust, call
+`scheme::check_syntax` to check reader syntax without creating an engine.
+Use evaluation and behavior tests to check bindings, types, and outputs.
+
+```sh
+scheme check --format json script.scm
+cat script.scm | scheme check --format json -
+```
+
+Valid reader syntax exits 0 and prints `valid: true` in the JSON result on
+stdout. A reader error exits 1 and prints one JSON diagnostic on stderr.
+An input error exits 2. Each diagnostic has a stable `code`, a `source`, and
+a `message`. Reader locations include `byte_offset`, `line`, and `column`.
+An unclosed form reports its opener and where input ended, along with
+`expected_closer` and short excerpts. Use those positions to inspect the
+intended nesting, then run the script's behavior checks.
+
 ## Source and I/O
 
 Place library declarations and imports before program expressions. Imports

@@ -3,6 +3,7 @@
 //! An embeddable Scheme bytecode runtime.
 
 mod casefold;
+mod check;
 mod compiler;
 mod error;
 mod libraries;
@@ -13,6 +14,7 @@ mod primitives;
 mod reader;
 mod vm;
 
+pub use check::{ReadErrorCode, SyntaxError, check_syntax};
 pub use error::{Error, ErrorKind, SourceLocation};
 pub use libraries::{LibraryNamePart, SourceRequest};
 pub use vm::{Engine, HeapStats, Procedure, Value};

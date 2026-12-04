@@ -28,6 +28,7 @@ From this checkout, run a file or pipe an expression into the CLI.
 ```sh
 cargo run --release -- program.scm
 printf '(+ 20 22)\n' | cargo run --release -- -
+cargo run --release -- check --format json program.scm
 ```
 
 [Embedding guide](docs/embedding.md) · [Library and callback example](examples/library_embedding.rs)
