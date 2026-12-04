@@ -109,6 +109,8 @@ macro_rules! base_syntax {
 }
 
 base_syntax! {
+    "...",
+    "_",
     "=>",
     "and",
     "begin",
@@ -147,11 +149,16 @@ base_syntax! {
     "when",
 }
 
-fn base_primitive(name: &str) -> bool {
-    !matches!(
-        name,
-        "caddr" | "cadddr" | "read" | "write" | "write-shared" | "write-simple" | "display"
-    )
+fn base_primitive(primitive: Primitive) -> bool {
+    !primitive.is_cxr()
+        && !matches!(
+            primitive,
+            Primitive::Read
+                | Primitive::Write
+                | Primitive::WriteShared
+                | Primitive::WriteSimple
+                | Primitive::Display
+        )
 }
 
 pub(crate) fn implicit(name: &str) -> Option<Binding> {
@@ -678,8 +685,8 @@ impl Engine {
         if let Some(base) = standard(name) {
             let primitives = Primitive::BINDINGS.iter().filter_map(|&(name, primitive)| {
                 let included = match base {
-                    "base" => base_primitive(name),
-                    "cxr" => matches!(name, "caddr" | "cadddr"),
+                    "base" => base_primitive(primitive),
+                    "cxr" => primitive.is_cxr(),
                     "read" => name == "read",
                     "write" => {
                         matches!(name, "write" | "write-shared" | "write-simple" | "display")
@@ -772,5 +779,86 @@ impl Engine {
         }
         self.eval_compiled(function, fuel)?;
         Ok(bindings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    // R7RS-small Appendix A, with nonprinting separators removed.
+    const BASE: &str = "
+* + - ... / < <= = => > >= _ abs and append apply assoc assq assv begin
+binary-port? boolean=? boolean? bytevector bytevector-append bytevector-copy
+bytevector-copy! bytevector-length bytevector-u8-ref bytevector-u8-set!
+bytevector? caar cadr call-with-current-continuation call-with-port
+call-with-values call/cc car case cdar cddr cdr ceiling char->integer
+char-ready? char<=? char<? char=? char>=? char>? char? close-input-port
+close-output-port close-port complex? cond cond-expand cons current-error-port
+current-input-port current-output-port define define-record-type define-syntax
+define-values denominator do dynamic-wind else eof-object eof-object? eq?
+equal? eqv? error error-object-irritants error-object-message error-object?
+even? exact exact-integer-sqrt exact-integer? exact? expt features file-error?
+floor floor-quotient floor-remainder floor/ flush-output-port for-each gcd
+get-output-bytevector get-output-string guard if include include-ci inexact
+inexact? input-port-open? input-port? integer->char integer? lambda lcm length
+let let* let*-values let-syntax let-values letrec letrec* letrec-syntax list
+list->string list->vector list-copy list-ref list-set! list-tail list?
+make-bytevector make-list make-parameter make-string make-vector map max
+member memq memv min modulo negative? newline not null? number->string number?
+numerator odd? open-input-bytevector open-input-string open-output-bytevector
+open-output-string or output-port-open? output-port? pair? parameterize
+peek-char peek-u8 port? positive? procedure? quasiquote quote quotient raise
+raise-continuable rational? rationalize read-bytevector read-bytevector!
+read-char read-error? read-line read-string read-u8 real? remainder reverse
+round set! set-car! set-cdr! square string string->list string->number
+string->symbol string->utf8 string->vector string-append string-copy
+string-copy! string-fill! string-for-each string-length string-map string-ref
+string-set! string<=? string<? string=? string>=? string>? string? substring
+symbol->string symbol=? symbol? syntax-error syntax-rules textual-port?
+truncate truncate-quotient truncate-remainder truncate/ u8-ready? unless
+unquote unquote-splicing utf8->string values vector vector->list
+vector->string vector-append vector-copy vector-copy! vector-fill!
+vector-for-each vector-length vector-map vector-ref vector-set! vector? when
+with-exception-handler write-bytevector write-char write-string write-u8 zero?
+";
+
+    #[test]
+    fn standard_library_exports_match_appendix_a() -> Result<()> {
+        let cxr = [
+            "aaa", "aad", "ada", "add", "daa", "dad", "dda", "ddd", "aaaa", "aaad", "aada", "aadd",
+            "adaa", "adad", "adda", "addd", "daaa", "daad", "dada", "dadd", "ddaa", "ddad", "ddda",
+            "dddd",
+        ]
+        .map(|path| format!("c{path}r"));
+        let mut vm = Engine::new();
+        for (library, expected) in [
+            (
+                "base",
+                BASE.split_ascii_whitespace().collect::<BTreeSet<_>>(),
+            ),
+            ("case-lambda", BTreeSet::from(["case-lambda"])),
+            ("cxr", cxr.iter().map(String::as_str).collect()),
+            ("read", BTreeSet::from(["read"])),
+            (
+                "write",
+                BTreeSet::from(["display", "write", "write-shared", "write-simple"]),
+            ),
+        ] {
+            let mut fuel = u64::MAX;
+            let exports = vm.load_library(
+                &vec![
+                    NamePart::Identifier("scheme".into()),
+                    NamePart::Identifier(library.into()),
+                ],
+                &mut fuel,
+                0,
+            )?;
+            let actual = exports.keys().map(String::as_str).collect::<BTreeSet<_>>();
+            assert_eq!(actual, expected, "(scheme {library})");
+        }
+        Ok(())
     }
 }

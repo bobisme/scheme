@@ -1,6 +1,42 @@
 use scheme::{Engine, Value};
 
 #[test]
+fn composite_accessors_follow_each_path_in_a_tree() -> scheme::Result<()> {
+    fn tree(depth: usize, position: usize) -> String {
+        if depth == 0 {
+            position.to_string()
+        } else {
+            format!(
+                "(cons {} {})",
+                tree(depth - 1, position * 2),
+                tree(depth - 1, position * 2 + 1)
+            )
+        }
+    }
+
+    let mut vm = Engine::new();
+    vm.eval("(import (prefix (scheme cxr) paths:))")?;
+    for depth in [3, 4] {
+        vm.eval(&format!("(define tree {})", tree(depth, 0)))?;
+        for position in 0..1 << depth {
+            let path: String = (0..depth)
+                .map(|shift| {
+                    if position & (1 << shift) == 0 {
+                        'a'
+                    } else {
+                        'd'
+                    }
+                })
+                .collect();
+            let result = vm.eval(&format!("(paths:c{path}r tree)"))?;
+            assert_eq!(result, Value::Integer(position), "path c{path}r");
+        }
+    }
+    assert!(vm.eval("(import (only (scheme base) cddddr))").is_err());
+    assert!(vm.eval("(import (only (scheme cxr) caar))").is_err());
+    Ok(())
+}
+#[test]
 fn local_transformers_resolve_peers_and_literals_by_binding() -> scheme::Result<()> {
     let mut engine = Engine::new();
     let result = engine.eval(

@@ -66,8 +66,8 @@ ellipses, `let-syntax`, `letrec-syntax`, and internal `define-syntax`.
 Use `syntax-error` to report invalid forms during expansion. `do` uses tail
 calls to iterate with fresh bindings. Libraries can import and export
 top-level macros.
-The implemented `(scheme base)` bindings are also available in the initial
-embedding environment. `(scheme cxr)` exposes the implemented `caddr` and `cadddr`.
+The initial embedding environment exposes the base bindings. `(scheme cxr)`
+provides all three- and four-level composite pair accessors.
 `(scheme case-lambda)` provides arity-based procedure clauses with fixed and
 rest arguments.
 Bytevectors support immutable `#u8` literals, mutable copies, and UTF-8

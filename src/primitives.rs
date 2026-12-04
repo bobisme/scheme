@@ -23,6 +23,13 @@ macro_rules! primitives {
                     _ => None,
                 }
             }
+
+            fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                    Self::ParameterBody => unreachable!("internal primitive"),
+                }
+            }
         }
     };
 }
@@ -105,6 +112,19 @@ primitives! {
     VectorFill => "vector-fill!", VectorAppend => "vector-append",
     Map => "map", ForEach => "for-each", StringMap => "string-map", StringForEach => "string-for-each",
     VectorMap => "vector-map", VectorForEach => "vector-for-each",
+    Caaar => "caaar", Caadr => "caadr", Cadar => "cadar",
+    Cdaar => "cdaar", Cdadr => "cdadr", Cddar => "cddar", Cdddr => "cdddr",
+    Caaaar => "caaaar", Caaadr => "caaadr", Caadar => "caadar", Caaddr => "caaddr",
+    Cadaar => "cadaar", Cadadr => "cadadr", Caddar => "caddar",
+    Cdaaar => "cdaaar", Cdaadr => "cdaadr", Cdadar => "cdadar", Cdaddr => "cdaddr",
+    Cddaar => "cddaar", Cddadr => "cddadr", Cdddar => "cdddar", Cddddr => "cddddr",
+}
+
+impl Primitive {
+    pub(crate) fn is_cxr(self) -> bool {
+        matches!(self, Self::Caddr | Self::Cadddr)
+            || (Self::Caaar as usize..=Self::Cddddr as usize).contains(&(self as usize))
+    }
 }
 
 pub(crate) fn arity() -> Error {
@@ -489,6 +509,16 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
             } else {
                 *irritants
             }
+        }
+        p if p.is_cxr() => {
+            let name = p.name().as_bytes();
+            name[1..name.len() - 1]
+                .iter()
+                .rev()
+                .try_fold(a, |value, &operation| {
+                    let (car, cdr) = pair(vm, value)?;
+                    Ok(if operation == b'a' { car } else { cdr })
+                })?
         }
         _ => return extended(vm, p, &[a]),
     })
