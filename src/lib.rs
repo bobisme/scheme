@@ -12,6 +12,7 @@ mod primitives;
 mod reader;
 mod vm;
 
+pub use libraries::{LibraryNamePart, SourceRequest};
 pub use vm::{Engine, Procedure, Value};
 
 /// An error raised while reading, compiling, or running Scheme.

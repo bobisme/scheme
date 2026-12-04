@@ -137,9 +137,13 @@ impl Datum {
 }
 
 pub(crate) fn read(source: &str) -> Result<Vec<Datum>> {
+    read_source(source, false)
+}
+
+pub(crate) fn read_source(source: &str, fold_case: bool) -> Result<Vec<Datum>> {
     let mut reader = Reader {
         rest: source,
-        fold_case: false,
+        fold_case,
         labels: PendingLabels::default(),
     };
     let mut datums = Vec::new();

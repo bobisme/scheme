@@ -343,6 +343,13 @@ impl Compiler<'_> {
                 }
                 Some(("define-record-type", args)) => self.declare_record(args, true)?,
                 Some(("begin", rest)) => self.globals(rest)?,
+                Some((form @ ("include" | "include-ci" | "cond-expand"), args)) => {
+                    let forms = self.source_forms(form, args, 0)?;
+                    self.expansion_depth += 1;
+                    let result = self.globals(&forms);
+                    self.expansion_depth -= 1;
+                    result?;
+                }
                 _ => {}
             }
         }
@@ -791,6 +798,20 @@ impl Compiler<'_> {
         args: &[Datum],
         depth: usize,
     ) -> Result<Option<Datum>> {
+        if let Some(Binding::Syntax(form @ ("include" | "include-ci" | "cond-expand"))) =
+            binding.and_then(Resolved::global)
+        {
+            let body = self.source_forms(form, args, depth)?;
+            let begin = Mark {
+                namespace: CORE,
+                serial: 0,
+            }
+            .name("begin");
+            return Ok(Some(Datum::List(
+                std::iter::once(begin).chain(body).collect(),
+                None,
+            )));
+        }
         let (scope, namespace, transformer) = match binding {
             Some(Resolved::Lexical(Lexical::Macro(index))) => {
                 let local = self.local_macros[index]
@@ -820,6 +841,18 @@ impl Compiler<'_> {
                 self.same_literal(namespace, scope, literal, input)
             })
             .map(Some)
+    }
+
+    fn source_forms(&mut self, form: &str, args: &[Datum], depth: usize) -> Result<Vec<Datum>> {
+        if self.expansion_depth + depth >= 96 {
+            return Err(syntax("source expansion limit exceeded"));
+        }
+        if form == "cond-expand" {
+            Ok(self.vm.select_feature_clause(args)?.to_vec())
+        } else {
+            self.vm
+                .include_body(self.namespace, args, form == "include-ci")
+        }
     }
 
     fn expr(&mut self, datum: &Datum, out: Reg, tail: bool, global: bool) -> Result<()> {

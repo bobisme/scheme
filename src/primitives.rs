@@ -96,6 +96,7 @@ primitives! {
     Numerator => "numerator", Denominator => "denominator", Rationalize => "rationalize",
     Gcd => "gcd", Lcm => "lcm", FloorDiv => "floor/", TruncateDiv => "truncate/",
     NumberToString => "number->string", StringToNumber => "string->number",
+    Features => "features",
 }
 
 pub(crate) fn arity() -> Error {
@@ -577,6 +578,7 @@ pub(crate) fn apply(vm: &mut Engine, p: Primitive, args: &[Value]) -> Result<Val
             Ok(Value::Boolean(true))
         }
         List => Ok(vm.list(args.iter().copied())),
+        Features if args.is_empty() => Ok(vm.features()),
         Vector => Ok(vm.allocate(Object::Vector(args.to_vec(), true))),
         Append => {
             let Some((&last, rest)) = args.split_last() else {

@@ -205,3 +205,140 @@ fn library_initializers_share_the_evaluation_instruction_limit() -> scheme::Resu
     assert_eq!(engine.eval("(import (fuel two)) two")?, Value::Integer(2));
     Ok(())
 }
+#[test]
+fn host_resolution_is_lazy_named_and_caches_the_loaded_library() -> scheme::Result<()> {
+    use scheme::{LibraryNamePart, SourceRequest};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let mut engine = scheme::Engine::new();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&requests);
+    engine.set_source_resolver(move |request| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        Ok(match request {
+            SourceRequest::Library(
+                [
+                    LibraryNamePart::Identifier(name),
+                    LibraryNamePart::Integer(1),
+                ],
+            ) if name == "assets" => Some(
+                "(define-library (assets 1)
+                       (import (scheme base)) (export value)
+                       (begin (define value 42)))"
+                    .to_owned(),
+            ),
+            _ => None,
+        })
+    });
+    assert!(engine.eval("(import (scheme file))").is_err());
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    let source = "(import (assets 1)) value";
+    assert_eq!(engine.eval(source)?, scheme::Value::Integer(42));
+    assert_eq!(engine.eval(source)?, scheme::Value::Integer(42));
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+    let mut isolated = scheme::Engine::new();
+    assert!(isolated.eval(source).is_err());
+    isolated
+        .set_source_resolver(|_| Ok(Some("(define-library (wrong name) (begin #f))".to_owned())));
+    assert!(isolated.eval(source).is_err());
+    isolated.set_source_resolver(|_| Ok(None));
+    assert!(isolated.eval("(import (wrong name))").is_err());
+    Ok(())
+}
+
+#[test]
+fn includes_and_cond_expand_use_supplied_sources_without_loading_unselected_code()
+-> scheme::Result<()> {
+    use scheme::{LibraryNamePart, SourceRequest};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let mut vm = Engine::new();
+    vm.register_include_source("definitions", "(DEFINE ANSWER 40)");
+    let include_requests = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&include_requests);
+    vm.set_source_resolver(move |request| {
+        Ok(match request {
+            SourceRequest::Library([LibraryNamePart::Identifier(name)]) if name == "dormant" => {
+                Some(
+                    "(define-library (dormant)
+                       (import (scheme base))
+                       (begin (error \"initialized during feature detection\")))"
+                        .to_owned(),
+                )
+            }
+            SourceRequest::Include {
+                library: Some([LibraryNamePart::Identifier(name)]),
+                name: "declarations",
+            } if name == "answer" => {
+                observed.fetch_add(1, Ordering::Relaxed);
+                Some(
+                    "(import (scheme base))
+                     (export answer)
+                     (include-ci \"definitions\")"
+                        .to_owned(),
+                )
+            }
+            _ => None,
+        })
+    });
+    let result = vm.eval(
+        r#"(define-library (answer)
+              (cond-expand
+                ((and r7rs (library (dormant)) (not (library (scheme file))))
+                 (include-library-declarations "declarations"))
+                (else (include "unavailable"))))
+            (import (answer))
+            (let ()
+              (cond-expand ((or (library (scheme file)) r7rs)
+                            (define extra 2)))
+              (list (+ answer extra) (features)))"#,
+    )?;
+    assert_eq!(vm.write(result)?, "(42 (r7rs))");
+    assert_eq!(include_requests.load(Ordering::Relaxed), 1);
+    assert!(vm.eval("(import (dormant))").is_err());
+    Ok(())
+}
+
+#[test]
+fn program_includes_respect_lexical_bindings_and_bound_recursive_expansion() -> scheme::Result<()> {
+    let mut vm = Engine::new();
+    vm.register_include_source("top", "(define global-value 40)");
+    vm.register_include_source("local", "(define local-value (+ global-value 2))");
+    let result = vm.eval(
+        r#"(include "top")
+            (let ()
+              (include "local")
+              local-value)"#,
+    )?;
+    assert_eq!(result, Value::Integer(42));
+    assert_eq!(
+        vm.eval(r#"(let ((include (lambda (name) 17))) (include "unavailable"))"#)?,
+        Value::Integer(17)
+    );
+    let error = vm.eval(r#"(include "Cargo.toml")"#).unwrap_err();
+    assert!(error.to_string().contains("unknown include source"));
+    assert!(vm.eval("(cond-expand (else 1) (r7rs 2))").is_err());
+    assert_eq!(
+        vm.eval(
+            "(define-syntax if-r7rs
+                   (syntax-rules () ((_) (cond-expand (r7rs 42) (else 0)))))
+                 (if-r7rs)"
+        )?,
+        Value::Integer(42)
+    );
+    vm.register_include_source("cycle", r#"(include "cycle")"#);
+    assert!(
+        vm.eval(r#"(include "cycle")"#)
+            .unwrap_err()
+            .to_string()
+            .contains("expansion limit")
+    );
+    Ok(())
+}

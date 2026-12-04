@@ -45,6 +45,13 @@ an error, the engine remembers the error and preserves effects already performed
 The instruction limit covers all initializers and the program body in one
 `Engine::eval` call.
 
+`Engine::register_include_source` supplies named text for `include`,
+`include-ci`, and `include-library-declarations`. Embedders can also use
+`Engine::set_source_resolver` to supply missing includes or a matching
+`define-library` form for a library name. The default engine resolves these
+names from supplied source in memory. `cond-expand` tests library availability
+without running the library initializer.
+
 ## Language coverage
 
 The current runtime implements an R7RS-small subset. It includes lexical
@@ -83,11 +90,10 @@ Source loading and `read` share reader directives, character names, and
 string escapes. `#!fold-case` uses Unicode 17.0 case folding for unquoted
 identifiers. The folding data is covered by [the Unicode license](LICENSE-UNICODE).
 
-Full R7RS-small conformance remains open. In particular, the runtime needs the
-remaining library declarations and source resolution, standard library
-coverage, additional core forms, numeric and reader extensions, and full
-conformance testing. The numeric profile uses checked 64-bit exact integers
-and binary64 inexact reals. Division returns an inexact real when its exact
+Full R7RS-small conformance remains open. Remaining work includes standard
+library coverage and whole-suite conformance testing. The numeric profile uses
+checked 64-bit exact integers and binary64 inexact reals. Division returns an
+inexact real when its exact
 result is fractional. Plain fractional literals also read as inexact. An
 explicit exact fractional literal, an exact conversion of a fractional
 real, a non-real complex literal, and an out-of-range exact integer report

@@ -2,10 +2,10 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     Error, Result,
-    macros::Transformer,
+    macros::{Transformer, spelling},
     primitives::Primitive,
-    reader::Datum,
-    vm::{Engine, Index},
+    reader::{self, Datum},
+    vm::{Engine, Index, Value},
 };
 
 pub(crate) type Namespace = usize;
@@ -37,13 +37,30 @@ impl Entry {
 pub(crate) type Environment = HashMap<String, Entry>;
 type Exports = HashMap<String, Binding>;
 
+/// A component of a library name passed to the host source resolver.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum NamePart {
+pub enum LibraryNamePart {
     Identifier(String),
     Integer(i64),
 }
 
+use LibraryNamePart as NamePart;
 type Name = Vec<NamePart>;
+
+/// Source that the Scheme engine is asking the host to supply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceRequest<'a> {
+    /// A library request expects one definition with this name.
+    Library(&'a [LibraryNamePart]),
+    /// An inclusion request supplies source text in the named library or program.
+    Include {
+        library: Option<&'a [LibraryNamePart]>,
+        name: &'a str,
+    },
+}
+
+type SourceResolver = dyn Fn(SourceRequest<'_>) -> Result<Option<String>> + Send + Sync;
+type IncludeKey = (Option<Name>, String);
 
 struct Declaration {
     imports: Vec<Import>,
@@ -52,7 +69,7 @@ struct Declaration {
 }
 
 enum Library {
-    Declared(Arc<Declaration>),
+    Declared(Arc<[Datum]>),
     Loading,
     Loaded(Arc<Exports>),
     Failed(Error),
@@ -70,7 +87,11 @@ enum Import {
 pub(crate) struct Libraries {
     root: Environment,
     namespaces: Vec<Environment>,
+    namespace_libraries: Vec<Name>,
     definitions: HashMap<Name, Library>,
+    resolver: Option<Box<SourceResolver>>,
+    include_sources: HashMap<String, Arc<str>>,
+    resolved_includes: HashMap<IncludeKey, Arc<str>>,
     pub(crate) macros: Vec<(Namespace, Transformer)>,
 }
 
@@ -93,6 +114,7 @@ base_syntax! {
     "begin",
     "case",
     "cond",
+    "cond-expand",
     "define",
     "define-record-type",
     "define-syntax",
@@ -101,6 +123,8 @@ base_syntax! {
     "else",
     "guard",
     "if",
+    "include",
+    "include-ci",
     "lambda",
     "let",
     "let*",
@@ -153,7 +177,7 @@ impl Libraries {
         }
     }
 
-    fn add_namespace(&mut self, imports: Exports) -> Namespace {
+    fn add_namespace(&mut self, imports: Exports, library: Name) -> Namespace {
         self.namespaces.push(
             imports
                 .into_iter()
@@ -168,6 +192,7 @@ impl Libraries {
                 })
                 .collect(),
         );
+        self.namespace_libraries.push(library);
         self.namespaces.len()
     }
 }
@@ -186,7 +211,7 @@ fn name(parts: &[Datum]) -> Result<Name> {
     parts
         .iter()
         .map(|part| match part {
-            Datum::Name(part) => Ok(NamePart::Identifier(part.clone())),
+            Datum::Name(part) => Ok(NamePart::Identifier(spelling(part).to_owned())),
             Datum::Int(part) if *part >= 0 => Ok(NamePart::Integer(*part)),
             _ => Err(Error::new("invalid library name component")),
         })
@@ -196,10 +221,17 @@ fn name(parts: &[Datum]) -> Result<Name> {
 fn standard(name: &Name) -> Option<&str> {
     match name.as_slice() {
         [NamePart::Identifier(prefix), NamePart::Identifier(name)] if prefix == "scheme" => {
-            Some(name)
+            match name.as_str() {
+                "base" | "case-lambda" | "cxr" | "read" | "write" => Some(name),
+                _ => None,
+            }
         }
         _ => None,
     }
+}
+
+fn reserved(name: &Name) -> bool {
+    matches!(name.first(), Some(NamePart::Identifier(prefix)) if prefix == "scheme")
 }
 
 fn describe(name: &Name) -> String {
@@ -256,12 +288,26 @@ impl Import {
 }
 
 impl Declaration {
-    fn parse(clauses: &[Datum]) -> Result<Self> {
+    fn parse(engine: &mut Engine, library: &Name, clauses: &[Datum]) -> Result<Self> {
         let mut declaration = Self {
             imports: Vec::new(),
             exports: Vec::new(),
             body: Vec::new(),
         };
+        declaration.append(engine, library, clauses, 0)?;
+        Ok(declaration)
+    }
+
+    fn append(
+        &mut self,
+        engine: &mut Engine,
+        library: &Name,
+        clauses: &[Datum],
+        depth: usize,
+    ) -> Result<()> {
+        if depth >= 96 {
+            return Err(Error::new("library declaration expansion limit exceeded"));
+        }
         for clause in clauses {
             let [head, items @ ..] = clause.list()? else {
                 return Err(Error::new("empty library declaration"));
@@ -269,7 +315,7 @@ impl Declaration {
             match head.name() {
                 Some("import") => {
                     for item in items {
-                        declaration.imports.push(Import::parse(item)?);
+                        self.imports.push(Import::parse(item)?);
                     }
                 }
                 Some("export") => {
@@ -285,14 +331,29 @@ impl Declaration {
                             }
                             (identifier(from)?, identifier(to)?)
                         };
-                        declaration.exports.push(export);
+                        self.exports.push(export);
                     }
                 }
-                Some("begin") => declaration.body.extend_from_slice(items),
+                Some("begin") => self.body.extend_from_slice(items),
+                Some("include" | "include-ci") => {
+                    self.body.extend(engine.read_includes(
+                        Some(library),
+                        items,
+                        head.name() == Some("include-ci"),
+                    )?);
+                }
+                Some("include-library-declarations") => {
+                    let source = engine.read_includes(Some(library), items, false)?;
+                    self.append(engine, library, &source, depth + 1)?;
+                }
+                Some("cond-expand") => {
+                    let chosen = engine.select_feature_clause(items)?;
+                    self.append(engine, library, chosen, depth + 1)?;
+                }
                 _ => return Err(Error::new("unsupported library declaration")),
             }
         }
-        Ok(declaration)
+        Ok(())
     }
 }
 
@@ -312,6 +373,183 @@ fn exported(exports: &Exports, name: &str) -> Result<Binding> {
 }
 
 impl Engine {
+    /// Supply missing Scheme source through a host callback.
+    ///
+    /// Return `Ok(None)` when the requested source is unavailable. The
+    /// default engine resolves only its built-ins and source already supplied
+    /// by the host or program. Resolved includes are cached by library and name.
+    /// Replacing the resolver clears that cache.
+    pub fn set_source_resolver(
+        &mut self,
+        resolver: impl Fn(SourceRequest<'_>) -> Result<Option<String>> + Send + Sync + 'static,
+    ) {
+        self.libraries.resolver = Some(Box::new(resolver));
+        self.libraries.resolved_includes.clear();
+    }
+
+    /// Register text under a name accepted by the include forms.
+    /// Registered source takes precedence over the host resolver.
+    pub fn register_include_source(
+        &mut self,
+        name: impl Into<String>,
+        source: impl Into<Arc<str>>,
+    ) {
+        self.libraries
+            .include_sources
+            .insert(name.into(), source.into());
+    }
+
+    fn include_source(&mut self, library: Option<&Name>, name: &str) -> Result<Arc<str>> {
+        if let Some(source) = self.libraries.include_sources.get(name) {
+            return Ok(Arc::clone(source));
+        }
+        let key = (library.cloned(), name.to_owned());
+        if let Some(source) = self.libraries.resolved_includes.get(&key) {
+            return Ok(Arc::clone(source));
+        }
+        if let Some(resolver) = &self.libraries.resolver
+            && let Some(source) = resolver(SourceRequest::Include {
+                library: library.map(Vec::as_slice),
+                name,
+            })?
+        {
+            let source: Arc<str> = Arc::from(source);
+            self.libraries
+                .resolved_includes
+                .insert(key, Arc::clone(&source));
+            return Ok(source);
+        }
+        Err(Error::new(format!("unknown include source: {name}")))
+    }
+
+    fn read_includes(
+        &mut self,
+        library: Option<&Name>,
+        names: &[Datum],
+        fold_case: bool,
+    ) -> Result<Vec<Datum>> {
+        if names.is_empty() {
+            return Err(Error::new("include expects at least one source name"));
+        }
+        let mut result = Vec::new();
+        for name in names {
+            let Datum::Text(name) = name else {
+                return Err(Error::new("include expects literal source names"));
+            };
+            let source = self.include_source(library, name)?;
+            result.extend(reader::read_source(&source, fold_case)?);
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn include_body(
+        &mut self,
+        namespace: Namespace,
+        names: &[Datum],
+        fold_case: bool,
+    ) -> Result<Vec<Datum>> {
+        let library = if namespace == TOP_LEVEL {
+            None
+        } else {
+            Some(self.libraries.namespace_libraries[namespace - 1].clone())
+        };
+        self.read_includes(library.as_ref(), names, fold_case)
+    }
+
+    fn resolve_library_source(&self, requested: &Name) -> Result<Option<Arc<[Datum]>>> {
+        let Some(resolver) = &self.libraries.resolver else {
+            return Ok(None);
+        };
+        let Some(source) = resolver(SourceRequest::Library(requested))? else {
+            return Ok(None);
+        };
+        let datums = reader::read(&source)?;
+        let [definition] = datums.as_slice() else {
+            return Err(Error::new(
+                "library resolver must supply one library definition",
+            ));
+        };
+        let [keyword, library, clauses @ ..] = definition.list()? else {
+            return Err(Error::new(
+                "library resolver must supply a library definition",
+            ));
+        };
+        if keyword.name() != Some("define-library") || name(library.list()?)? != *requested {
+            return Err(Error::new(format!(
+                "resolver supplied a different definition for {}",
+                describe(requested)
+            )));
+        }
+        Ok(Some(Arc::from(clauses)))
+    }
+
+    fn supply_library(&mut self, name: &Name) -> Result<bool> {
+        if self.libraries.definitions.contains_key(name) {
+            return Ok(true);
+        }
+        if reserved(name) {
+            return Ok(standard(name).is_some());
+        }
+        let Some(clauses) = self.resolve_library_source(name)? else {
+            return Ok(false);
+        };
+        self.libraries
+            .definitions
+            .insert(name.clone(), Library::Declared(clauses));
+        Ok(true)
+    }
+
+    pub(crate) fn features(&mut self) -> Value {
+        let r7rs = self.symbol("r7rs");
+        self.cons(r7rs, Value::Nil)
+    }
+
+    pub(crate) fn select_feature_clause<'a>(
+        &mut self,
+        clauses: &'a [Datum],
+    ) -> Result<&'a [Datum]> {
+        let mut selected = None;
+        for (index, clause) in clauses.iter().enumerate() {
+            let [condition, body @ ..] = clause.list()? else {
+                return Err(Error::new("empty cond-expand clause"));
+            };
+            if condition.name().map(spelling) == Some("else") {
+                if index + 1 != clauses.len() {
+                    return Err(Error::new("cond-expand else clause must be last"));
+                }
+                return Ok(selected.unwrap_or(body));
+            }
+            if selected.is_none() && self.feature_available(condition)? {
+                selected = Some(body);
+            }
+        }
+        Ok(selected.unwrap_or_default())
+    }
+
+    fn feature_available(&mut self, condition: &Datum) -> Result<bool> {
+        if let Some(feature) = condition.name() {
+            return Ok(spelling(feature) == "r7rs");
+        }
+        let [keyword, args @ ..] = condition.list()? else {
+            return Err(Error::new("empty cond-expand feature requirement"));
+        };
+        match (keyword.name().map(spelling), args) {
+            (Some("library"), [library]) => self.supply_library(&name(library.list()?)?),
+            (Some("not"), [condition]) => Ok(!self.feature_available(condition)?),
+            (Some(operator @ ("and" | "or")), conditions) => {
+                let identity = operator == "and";
+                for condition in conditions {
+                    let available = self.feature_available(condition)?;
+                    if available != identity {
+                        return Ok(available);
+                    }
+                }
+                Ok(identity)
+            }
+            _ => Err(Error::new("invalid cond-expand feature requirement")),
+        }
+    }
+
     pub(crate) fn prepare_program<'a>(
         &mut self,
         mut datums: &'a [Datum],
@@ -332,7 +570,7 @@ impl Engine {
                         return Err(Error::new("define-library needs a name"));
                     };
                     let name = name(library.list()?)?;
-                    if matches!(name.first(), Some(NamePart::Identifier(prefix)) if prefix == "scheme")
+                    if reserved(&name)
                         || self.libraries.definitions.contains_key(&name)
                         || declarations.contains_key(&name)
                     {
@@ -341,10 +579,7 @@ impl Engine {
                             describe(&name)
                         )));
                     }
-                    declarations.insert(
-                        name,
-                        Library::Declared(Arc::new(Declaration::parse(clauses)?)),
-                    );
+                    declarations.insert(name, Library::Declared(Arc::from(clauses)));
                 }
                 Some("import") => {
                     for import in args {
@@ -475,12 +710,13 @@ impl Engine {
                 _ => return Err(Error::new(format!("unknown library: {}", describe(name)))),
             }
         }
+        self.supply_library(name)?;
         let entry = self
             .libraries
             .definitions
             .get_mut(name)
             .ok_or_else(|| Error::new(format!("unknown library: {}", describe(name))))?;
-        let declaration = match entry {
+        let clauses = match entry {
             Library::Loaded(exports) => return Ok(Arc::clone(exports)),
             Library::Failed(error) => return Err(error.clone()),
             Library::Loading => {
@@ -489,20 +725,24 @@ impl Engine {
                     describe(name)
                 )));
             }
-            Library::Declared(declaration) => Arc::clone(declaration),
+            Library::Declared(clauses) => Arc::clone(clauses),
         };
         *entry = Library::Loading;
 
-        let imports = match self.resolve_imports(&declaration.imports, fuel, depth + 1) {
-            Ok(imports) => imports,
+        let prepared = Declaration::parse(self, name, &clauses).and_then(|declaration| {
+            let imports = self.resolve_imports(&declaration.imports, fuel, depth + 1)?;
+            Ok((declaration, imports))
+        });
+        let (declaration, imports) = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
                 self.libraries
                     .definitions
-                    .insert(name.clone(), Library::Declared(declaration));
+                    .insert(name.clone(), Library::Declared(clauses));
                 return Err(error);
             }
         };
-        let namespace = self.libraries.add_namespace(imports);
+        let namespace = self.libraries.add_namespace(imports, name.clone());
         let result = self
             .initialize_library(&declaration, namespace, fuel)
             .map(Arc::new);
