@@ -54,3 +54,10 @@ Each engine loaded source through its normal runtime path.
 | Host calls | 17.8 µs | Chez · 27.0 µs |
 
 [Cold timings, p95, shared-source runs, and raw data](bench/README.md)
+
+## License
+
+The Scheme implementation is available under either license, at your choice.
+[MIT](LICENCE-MIT) · [Apache License 2.0](LICENCE-APACHE)
+
+The bundled Unicode case-folding data uses the [Unicode License v3](LICENSE-UNICODE).
