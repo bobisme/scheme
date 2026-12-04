@@ -7,6 +7,7 @@ mod compiler;
 mod libraries;
 mod macros;
 pub mod native;
+mod numbers;
 mod primitives;
 mod reader;
 mod vm;

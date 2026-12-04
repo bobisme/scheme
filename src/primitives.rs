@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::{
-    Error, Result,
+    Error, Result, numbers,
     vm::{Engine, Object, Value, bytevectors},
 };
 
@@ -89,21 +89,28 @@ primitives! {
     WriteChar => "write-char", WriteString => "write-string", Newline => "newline",
     WriteU8 => "write-u8", WriteBytevector => "write-bytevector", FlushOutputPort => "flush-output-port",
     CallWithPort => "call-with-port",
+    ExactIntegerP => "exact-integer?", RealP => "real?", ComplexP => "complex?",
+    RationalP => "rational?", ToExact => "exact", ToInexact => "inexact",
+    Floor => "floor", Ceiling => "ceiling", Truncate => "truncate", Round => "round",
+    Square => "square", Expt => "expt", ExactIntegerSqrt => "exact-integer-sqrt",
+    Numerator => "numerator", Denominator => "denominator", Rationalize => "rationalize",
+    Gcd => "gcd", Lcm => "lcm", FloorDiv => "floor/", TruncateDiv => "truncate/",
+    NumberToString => "number->string", StringToNumber => "string->number",
 }
 
 pub(crate) fn arity() -> Error {
     Error::new("wrong number of arguments")
 }
 
-fn numeric() -> Error {
+pub(crate) fn numeric() -> Error {
     Error::new("expected a number")
 }
 
-fn overflow() -> Error {
+pub(crate) fn overflow() -> Error {
     Error::new("integer overflow or division by zero")
 }
 
-fn number(value: Value) -> Result<f64> {
+pub(crate) fn number(value: Value) -> Result<f64> {
     match value {
         Value::Integer(n) => Ok(n as f64),
         Value::Float(n) => Ok(n),
@@ -136,6 +143,9 @@ fn ordered<T: Ord>(
 fn extended(vm: &mut Engine, primitive: Primitive, args: &[Value]) -> Result<Value> {
     use Primitive::*;
     let accept = match primitive {
+        operation if numbers::is_operation(operation) => {
+            return numbers::apply(vm, operation, args);
+        }
         BooleanEq | SymbolEq | CharEq | StringEq => Ordering::is_eq,
         CharLt | StringLt => Ordering::is_lt,
         CharLe | StringLe => Ordering::is_le,
@@ -224,7 +234,7 @@ pub(crate) fn arithmetic(p: Primitive, a: Value, b: Value) -> Result<Value> {
             Add | Sub | Mul | Mod | FloorRem | Rem | TruncRem => None,
             Div => {
                 if trunc_rem(a, b)? != 0 {
-                    return Err(Error::new("non-integer exact rationals are unsupported"));
+                    return Ok(Value::Float(a as f64 / b as f64));
                 }
                 a.checked_div(b)
             }
@@ -249,17 +259,32 @@ pub(crate) fn arithmetic(p: Primitive, a: Value, b: Value) -> Result<Value> {
         };
         return value.map(Value::Integer).ok_or_else(overflow);
     }
+    match p {
+        NumEq | Lt | Le | Gt | Ge => {
+            let order = numbers::compare(a, b)?;
+            return Ok(Value::Boolean(order.is_some_and(|order| match p {
+                NumEq => order.is_eq(),
+                Lt => order.is_lt(),
+                Le => order.is_le(),
+                Gt => order.is_gt(),
+                Ge => order.is_ge(),
+                _ => unreachable!(),
+            })));
+        }
+        FloorQuot | Quot | TruncQuot => {
+            return numbers::integer_division(a, b, p == FloorQuot).map(|(q, _)| q);
+        }
+        Mod | FloorRem | Rem | TruncRem => {
+            return numbers::inexact_remainder(a, b, matches!(p, Mod | FloorRem));
+        }
+        _ => {}
+    }
     let (a, b) = (number(a)?, number(b)?);
     Ok(match p {
         Add => Value::Float(a + b),
         Sub => Value::Float(a - b),
         Mul => Value::Float(a * b),
         Div => Value::Float(a / b),
-        NumEq => Value::Boolean(a == b),
-        Lt => Value::Boolean(a < b),
-        Le => Value::Boolean(a <= b),
-        Gt => Value::Boolean(a > b),
-        Ge => Value::Boolean(a >= b),
         Min => Value::Float(a.min(b)),
         Max => Value::Float(a.max(b)),
         _ => return Err(Error::new("expected exact integer operands")),
@@ -331,7 +356,7 @@ fn equal(vm: &Engine, a: Value, b: Value) -> Result<Value> {
     let mut pending = vec![(a, b)];
     let mut seen = std::collections::HashSet::new();
     while let Some((a, b)) = pending.pop() {
-        if a == b {
+        if numbers::eqv(a, b) {
             continue;
         }
         let (Value::Object(a_ref), Value::Object(b_ref)) = (a, b) else {
@@ -373,8 +398,13 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
             Value::Integer(n) => Value::Integer(n.checked_abs().ok_or_else(overflow)?),
             _ => Value::Float(number(a)?.abs()),
         },
-        Even => Value::Boolean(a.as_integer()? % 2 == 0),
-        Odd => Value::Boolean(a.as_integer()? % 2 != 0),
+        Even | Odd => {
+            let even = match a {
+                Value::Integer(n) => n % 2 == 0,
+                value => numbers::finite_integer(value)? % 2.0 == 0.0,
+            };
+            Value::Boolean(even == (p == Even))
+        }
         Integer => Value::Boolean(
             matches!(a, Value::Integer(_))
                 || matches!(a, Value::Float(n) if n.is_finite() && n.fract() == 0.0),
@@ -488,7 +518,7 @@ pub(crate) fn binary(vm: &mut Engine, p: Primitive, a: Value, b: Value) -> Resul
             result.push_str(text(vm, b)?);
             vm.allocate(Object::Text(result))
         }
-        Eq | Eqv => Value::Boolean(a == b),
+        Eq | Eqv => Value::Boolean(numbers::eqv(a, b)),
         Equal => return equal(vm, a, b),
         Append => {
             let values = list_parts(vm, a)?;

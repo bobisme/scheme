@@ -1,6 +1,10 @@
 use std::{collections::HashMap, sync::Arc};
 
-use crate::{Error, Result, casefold, macros::identifier_key};
+use crate::{
+    Error, Result, casefold,
+    macros::identifier_key,
+    numbers::{self, Number},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Datum {
@@ -284,58 +288,16 @@ impl Reader<'_> {
             _ if token.eq_ignore_ascii_case("#f") || token.eq_ignore_ascii_case("#false") => {
                 Ok(Datum::Bool(false))
             }
-            _ if token.eq_ignore_ascii_case("+inf.0") => Ok(Datum::Float(f64::INFINITY)),
-            _ if token.eq_ignore_ascii_case("-inf.0") => Ok(Datum::Float(f64::NEG_INFINITY)),
-            _ if token.eq_ignore_ascii_case("+nan.0") || token.eq_ignore_ascii_case("-nan.0") => {
-                Ok(Datum::Float(f64::NAN))
-            }
-            _ => {
-                if let Ok(value) = token.parse() {
-                    return Ok(Datum::Int(value));
-                }
-                if let Some(prefix) = token.get(..2) {
-                    let radix = match prefix {
-                        "#b" | "#B" => Some(2),
-                        "#o" | "#O" => Some(8),
-                        "#d" | "#D" => Some(10),
-                        "#x" | "#X" => Some(16),
-                        _ => None,
-                    };
-                    if let Some(radix) = radix {
-                        return i64::from_str_radix(&token[2..], radix)
-                            .map(Datum::Int)
-                            .map_err(|_| Error::new("invalid or out-of-range exact integer"));
-                    }
-                }
-                let unsigned = token.strip_prefix(['+', '-']).unwrap_or(token);
-                if unsigned.starts_with(|c: char| c.is_ascii_digit())
-                    || unsigned
-                        .strip_prefix('.')
-                        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
-                {
-                    if token
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || b == b'+' || b == b'-')
-                    {
-                        return Err(Error::new("out-of-range exact integer"));
-                    }
-                    return token
-                        .parse()
-                        .map(Datum::Float)
-                        .map_err(|_| Error::new("unsupported number"));
-                }
-                if token.starts_with('#') {
-                    return Err(Error::new("unsupported reader syntax"));
-                }
-                if token.eq_ignore_ascii_case("+i") || token.eq_ignore_ascii_case("-i") {
-                    return Err(Error::new("unsupported number"));
-                }
-                Ok(Datum::Name(if fold_case {
-                    casefold::fold(token)
-                } else {
-                    token.into()
-                }))
-            }
+            _ if numbers::looks_numeric(token) => match numbers::parse(token, 10) {
+                Some(Number::Integer(n)) => Ok(Datum::Int(n)),
+                Some(Number::Real(n)) => Ok(Datum::Float(n)),
+                None => Err(Error::new("unsupported number or reader syntax")),
+            },
+            _ => Ok(Datum::Name(if fold_case {
+                casefold::fold(token)
+            } else {
+                token.into()
+            })),
         }
     }
 

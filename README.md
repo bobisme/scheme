@@ -86,8 +86,12 @@ identifiers. The folding data is covered by [the Unicode license](LICENSE-UNICOD
 Full R7RS-small conformance remains open. In particular, the runtime needs the
 remaining library declarations and source resolution, standard library
 coverage, additional core forms, numeric and reader extensions, and full
-conformance testing. Exact integers use checked
-64-bit arithmetic. Code and interned symbols remain resident for the life of
+conformance testing. The numeric profile uses checked 64-bit exact integers
+and binary64 inexact reals. Division returns an inexact real when its exact
+result is fractional. Plain fractional literals also read as inexact. An
+explicit exact fractional literal, an exact conversion of a fractional
+real, a non-real complex literal, and an out-of-range exact integer report
+an implementation restriction. Code and interned symbols remain resident for the life of
 the engine. An optional instruction limit bounds VM dispatches per entry.
 The budget includes Scheme hooks and handlers. Exhaustion reports an error
 to Rust and discards the active dynamic context. Individual primitives and
