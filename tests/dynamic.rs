@@ -6,6 +6,59 @@ fn printed(vm: &mut Engine, source: &str) -> String {
 }
 
 #[test]
+fn guard_selects_clauses_after_winding_out_and_delegates_at_the_raise_site() {
+    let mut vm = Engine::new();
+    assert_eq!(
+        printed(
+            &mut vm,
+            "
+        (define p (make-parameter 'outside))
+        (define path '())
+        (define (log label) (set! path (cons (list label (p)) path)))
+        (define matched
+          (guard (condition ((begin (log 'matched) condition) => (lambda (x) (list x (p)))))
+            (parameterize ((p 'inside))
+              (dynamic-wind (lambda () (log 'enter)) (lambda () (raise 'yes))
+                            (lambda () (log 'exit))))))
+        (define continued
+          (with-exception-handler
+            (lambda (condition) (log 'outer-handler) (values condition (p)))
+            (lambda ()
+              (guard (condition ((begin (log 'missed) #f) 'unexpected))
+                (parameterize ((p 'resume))
+                  (call-with-values (lambda () (raise-continuable 'delegated)) list))))))
+        (list matched continued (reverse path))"
+        ),
+        "((yes outside) (delegated resume) ((enter inside) (exit inside) (matched outside) (missed outside) (outer-handler resume)))",
+    );
+}
+
+#[test]
+fn guard_preserves_multiple_values_and_uses_its_own_control_bindings() {
+    let mut vm = Engine::new();
+    assert_eq!(
+        printed(
+            &mut vm,
+            "
+        (define-library (test guard)
+          (import (only (scheme base) define values)
+                  (prefix (only (scheme base) guard raise else) private:))
+          (export handled normal)
+          (begin
+            (define (handled call/cc with-exception-handler)
+              (private:guard (condition (private:else (values condition 2)))
+                (private:raise 1)))
+            (define (normal) (private:guard (condition) (values)))))
+        (import (test guard))
+        (list (call-with-values (lambda () (handled #f #f)) list)
+              (call-with-values normal list)
+              (guard (condition (condition)) (raise 42)))"
+        ),
+        "((1 2) () 42)",
+    );
+}
+
+#[test]
 fn sibling_transfers_run_wind_hooks_in_order_and_skip_the_shared_scope() {
     let mut vm = Engine::new();
     assert_eq!(

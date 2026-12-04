@@ -1,6 +1,69 @@
 use scheme::{Engine, Value};
 
 #[test]
+fn local_transformers_resolve_peers_and_literals_by_binding() -> scheme::Result<()> {
+    let mut engine = Engine::new();
+    let result = engine.eval(
+        "(let-syntax ((select (syntax-rules () ((_) 'outer))))
+           (list
+             (let-syntax ((select (syntax-rules () ((_) 'inner)))
+                          (peer (syntax-rules () ((_) (select)))))
+               (list (select) (peer)))
+             (letrec-syntax ((select (syntax-rules () ((_) 'inner)))
+                             (peer (syntax-rules (select)
+                                     ((_ select) (select))
+                                     ((_ other) 'shadowed))))
+               (list (peer select) (let ((select 0)) (peer select))))
+             (let ((key 40))
+               (let-syntax ((choose (syntax-rules (key)
+                                      ((_ key) key)
+                                      ((_ other) -1)))
+                            (add! (syntax-rules ()
+                                    ((_ value) (set! key (+ key value))))))
+                 ((lambda () (let ((key 0)) (add! 2))))
+                 (list (choose key) (let ((key 0)) (choose key)))))))",
+    )?;
+    assert_eq!(
+        engine.write(result)?,
+        "((inner outer) (inner shadowed) (42 -1))"
+    );
+    Ok(())
+}
+
+#[test]
+fn generated_transformers_keep_binders_fresh_and_expand_internal_definitions() -> scheme::Result<()>
+{
+    let mut engine = Engine::new();
+    let result = engine.eval(
+        "(define-syntax make
+           (syntax-rules ()
+             ((_ k)
+              (let ((tmp 1))
+                (let-syntax ((k (syntax-rules ()
+                                  ((_ expr) (let ((tmp 2)) expr)))))
+                  (k tmp))))))
+         (list (make get)
+           (let ()
+             (define-syntax setup
+               (syntax-rules ()
+                 ((_ name)
+                  (begin (define (name) (read-later))
+                         (define (helper) later)
+                         (define-syntax read-later (syntax-rules () ((_) (helper))))))))
+             (setup get)
+             (define later 42)
+             (get)))",
+    )?;
+    assert_eq!(engine.write(result)?, "(1 42)");
+    assert!(engine.eval("(let ((x 1)) x (define x 2) x)").is_err());
+    let error = engine
+        .eval("(letrec-syntax ((spin (syntax-rules () ((_) (begin (spin)))))) (spin))")
+        .unwrap_err();
+    assert!(error.to_string().contains("macro expansion limit"));
+    Ok(())
+}
+
+#[test]
 fn exported_macros_keep_private_bindings_and_recognize_import_aliases() -> scheme::Result<()> {
     let mut engine = Engine::new();
     engine.eval(

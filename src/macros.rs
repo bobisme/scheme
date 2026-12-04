@@ -4,7 +4,7 @@ use crate::{Error, Result, libraries::Namespace, reader::Datum};
 
 #[derive(Clone)]
 pub(crate) struct Transformer {
-    ellipsis: String,
+    ellipsis: Option<String>,
     literals: HashSet<String>,
     rules: Vec<(Datum, Datum)>,
 }
@@ -23,16 +23,29 @@ pub(crate) struct Mark {
     pub(crate) serial: u64,
 }
 
-/// Introduced identifiers first resolve against binders bearing the same mark.
-/// Free references use the namespace of the transformer definition.
-pub(crate) fn spelling(name: &str) -> &str {
-    name.strip_prefix('\0')
-        .and_then(|marked| marked.splitn(3, '\0').nth(2))
-        .unwrap_or(name)
+impl Mark {
+    pub(crate) fn name(self, name: &str) -> Datum {
+        Datum::Name(format!("\0{}\0{}\0{name}", self.namespace, self.serial))
+    }
+
+    pub(crate) fn split(name: &str) -> Option<(Self, &str)> {
+        let (namespace, rest) = name.strip_prefix('\0')?.split_once('\0')?;
+        let (serial, name) = rest.split_once('\0')?;
+        Some((
+            Self {
+                namespace: namespace.parse().ok()?,
+                serial: serial.parse().ok()?,
+            },
+            name,
+        ))
+    }
 }
 
-pub(crate) fn origin(name: &str) -> Option<Namespace> {
-    name.strip_prefix('\0')?.split_once('\0')?.0.parse().ok()
+pub(crate) fn spelling(mut name: &str) -> &str {
+    while let Some((_, original)) = Mark::split(name) {
+        name = original;
+    }
+    name
 }
 
 impl Transformer {
@@ -41,8 +54,10 @@ impl Transformer {
             return Err(Error::new("empty syntax transformer"));
         };
         let (ellipsis, literals, rules) = match rest {
-            [Datum::Name(ellipsis), literals, rules @ ..] => (ellipsis.as_str(), literals, rules),
-            [literals, rules @ ..] => ("...", literals, rules),
+            [Datum::Name(ellipsis), literals, rules @ ..] => {
+                (Some(ellipsis.clone()), literals, rules)
+            }
+            [literals, rules @ ..] => (None, literals, rules),
             _ => return Err(Error::new("syntax-rules requires a literal list")),
         };
         let literals = literals
@@ -56,7 +71,7 @@ impl Transformer {
             })
             .collect::<Result<HashSet<_>>>()?;
         let mut transformer = Self {
-            ellipsis: ellipsis.into(),
+            ellipsis,
             literals,
             rules: Vec::new(),
         };
@@ -103,7 +118,15 @@ impl Transformer {
     }
 
     fn is_variable(&self, name: &str) -> bool {
-        name != "_" && name != self.ellipsis && !self.literals.contains(name)
+        spelling(name) != "_" && !self.is_ellipsis(name) && !self.literals.contains(name)
+    }
+
+    fn is_ellipsis(&self, name: &str) -> bool {
+        !self.literals.contains(name)
+            && self
+                .ellipsis
+                .as_deref()
+                .map_or_else(|| spelling(name) == "...", |ellipsis| name == ellipsis)
     }
 
     fn pattern_names<'a>(&self, pattern: &'a Datum, out: &mut Vec<&'a str>) {
@@ -137,7 +160,9 @@ impl Transformer {
                 captures.insert(variable.clone(), Capture::Value(input.clone()));
                 true
             }
-            (Datum::Name(name), _) if name == "_" && !self.literals.contains(name) => true,
+            (Datum::Name(name), _) if spelling(name) == "_" && !self.literals.contains(name) => {
+                true
+            }
             (Datum::Name(name), Datum::Name(input)) => same_binding(name, input),
             (Datum::List(pattern, ptail), Datum::List(input, itail)) => self.match_sequence(
                 (pattern, ptail.as_deref()),
@@ -166,7 +191,11 @@ impl Transformer {
         remaining: &mut usize,
     ) -> Result<bool> {
         while let Some((head, rest)) = pattern.0.split_first() {
-            if matches!(rest.first().and_then(Datum::name), Some(name) if name == self.ellipsis) {
+            if rest
+                .first()
+                .and_then(Datum::name)
+                .is_some_and(|name| self.is_ellipsis(name))
+            {
                 let mut variables = Vec::new();
                 self.pattern_names(head, &mut variables);
                 let mut groups = Vec::new();
@@ -242,14 +271,11 @@ impl Transformer {
                     }
                 }
             }
-            Datum::Name(name) if origin(name).is_some() => template.clone(),
-            Datum::Name(name) => {
-                Datum::Name(format!("\0{}\0{}\0{name}", mark.namespace, mark.serial))
-            }
+            Datum::Name(name) => mark.name(name),
             Datum::List(items, tail) => {
                 if let [ellipsis, item] = items.as_slice()
                     && tail.is_none()
-                    && ellipsis.name() == Some(&self.ellipsis)
+                    && ellipsis.name().is_some_and(|name| self.is_ellipsis(name))
                 {
                     return self.render_escaped(item, captures, path, mark, remaining);
                 }
@@ -317,7 +343,11 @@ impl Transformer {
     ) -> Result<Vec<Datum>> {
         let mut output = Vec::new();
         while let Some((head, rest)) = items.split_first() {
-            if rest.first().and_then(Datum::name) == Some(&self.ellipsis) {
+            if rest
+                .first()
+                .and_then(Datum::name)
+                .is_some_and(|name| self.is_ellipsis(name))
+            {
                 let mut count = None;
                 repetition_count(head, captures, path, &mut count)?;
                 let count = count.ok_or_else(|| {
