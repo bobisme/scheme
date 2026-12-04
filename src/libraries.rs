@@ -106,6 +106,7 @@ base_syntax! {
     "letrec",
     "letrec*",
     "or",
+    "parameterize",
     "quasiquote",
     "quote",
     "set!",

@@ -6,7 +6,10 @@ use crate::{
     macros::{Mark, Transformer, origin, spelling},
     primitives::Primitive,
     reader::Datum,
-    vm::{Engine, Function, Index, Object, Op, Operand, Reg, Value},
+    vm::{
+        Engine, Function, Index, Object, Op, Operand, Reg, Value,
+        dynamic::{Builtin, Instruction},
+    },
 };
 
 pub(crate) fn compile(vm: &mut Engine, source: &[Datum], namespace: Namespace) -> Result<Index> {
@@ -630,6 +633,7 @@ impl Compiler<'_> {
             Some("let-values" | "let*-values") => {
                 self.let_values(args, out, tail, keyword == Some("let*-values"))?;
             }
+            Some("parameterize") => self.parameterize(args, out, tail)?,
             Some("and" | "or") => {
                 let mut exits = Vec::new();
                 if let Some((last, prefix)) = args.split_last() {
@@ -736,6 +740,49 @@ impl Compiler<'_> {
             }
             _ => self.application(operator, args, out, tail, binding)?,
         }
+        Ok(())
+    }
+
+    fn parameterize(&mut self, args: &[Datum], out: Reg, tail: bool) -> Result<()> {
+        let [bindings, body @ ..] = args else {
+            return Err(syntax("parameterize expects bindings and a body"));
+        };
+        let bindings = bindings.list()?;
+        if bindings.is_empty() {
+            return self.body(body, out, tail);
+        }
+        let count = bindings.len() * 2;
+        let first = self.slots(count)?;
+        for (index, binding) in bindings.iter().enumerate() {
+            let [parameter, value] = binding.list()? else {
+                return Err(syntax("parameterize expects parameter and value pairs"));
+            };
+            let slot = first + (index * 2) as Reg;
+            self.expr(parameter, slot, false, false)?;
+            self.expr(value, slot + 1, false, false)?;
+        }
+        let converter = self.slots(1)?;
+        for index in 0..bindings.len() {
+            let slot = first + (index * 2) as Reg;
+            self.emit(Op::Dynamic(Instruction::Converter(converter, slot)));
+            let identity = self.emit(Op::JumpFalse(converter, 0));
+            self.emit(Op::Call(slot + 1, converter, slot + 1, 1));
+            self.patch(identity);
+        }
+        let args = self.slots(2)?;
+        self.lambda(&Datum::List(Vec::new(), None), body, args)?;
+        self.emit(Op::Dynamic(Instruction::PackParameters(
+            args + 1,
+            first,
+            count as Reg,
+        )));
+        let procedure = self.slots(1)?;
+        self.set_constant(procedure, Value::Primitive(Primitive::ParameterBody));
+        self.emit(if tail {
+            Op::Tail(procedure, args, 2)
+        } else {
+            Op::Call(out, procedure, args, 2)
+        });
         Ok(())
     }
 
@@ -1049,6 +1096,7 @@ impl Compiler<'_> {
                     | Primitive::CallWithValues
                     | Primitive::Values
             )
+            && Builtin::find(p).is_none()
         {
             let op = match args {
                 [a] => Op::Unary(out, p, self.operand(a, true)?),

@@ -37,7 +37,17 @@ const HARNESS: &str = r#"
 
 (define-syntax test-error
   (syntax-rules ()
-    ((_ argument ...) (record-chibi-skipped-error))))
+    ((_ expression) (test-error #f (lambda (condition) #t) expression))
+    ((_ label expression) (test-error label (lambda (condition) #t) expression))
+    ((_ label predicate expression)
+     (begin
+       (record-chibi-start 'expression)
+       (record-chibi-result
+         (call/cc
+           (lambda (escape)
+             (with-exception-handler
+               (lambda (condition) (escape (if (predicate condition) #t #f)))
+               (lambda () expression #f)))))))))
 "#;
 
 struct Group<'a> {
@@ -83,7 +93,6 @@ fn groups(source: &str) -> Result<Vec<Group<'_>>, &'static str> {
 struct Counts {
     passed: usize,
     failed: usize,
-    skipped_errors: usize,
     active: Option<Value>,
 }
 
@@ -115,11 +124,6 @@ fn run_group(source: &str) -> scheme::Result<Report> {
             counts.failed += 1;
         }
         counts.active = None;
-        Ok(Value::Unspecified)
-    });
-    let skipped = Arc::clone(&counts);
-    engine.register("record-chibi-skipped-error", move |_| {
-        skipped.lock().unwrap().skipped_errors += 1;
         Ok(Value::Unspecified)
     });
     engine.eval(HARNESS)?;
@@ -160,17 +164,16 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         let Report { counts, details } = run_group(group.source)?;
         totals.passed += counts.passed;
         totals.failed += counts.failed;
-        totals.skipped_errors += counts.skipped_errors;
         print!(
-            "{}: {} passed, {} failed, {} error checks skipped",
-            group.title, counts.passed, counts.failed, counts.skipped_errors
+            "{}: {} passed, {} failed",
+            group.title, counts.passed, counts.failed
         );
         match details {
             Some(error) => {
                 stopped += 1;
                 println!(" [stopped: {error}]");
             }
-            None if counts.passed > 0 && counts.failed == 0 && counts.skipped_errors == 0 => {
+            None if counts.passed > 0 && counts.failed == 0 => {
                 complete += 1;
                 println!(" [passed]");
             }
@@ -178,14 +181,13 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "{} of {} groups passed, {} stopped. Reached {} assertions: {} passed, {} failed, {} error checks skipped.",
+        "{} of {} groups passed, {} stopped. Reached {} assertions: {} passed, {} failed.",
         complete,
         groups.len(),
         stopped,
-        totals.passed + totals.failed + totals.skipped_errors,
+        totals.passed + totals.failed,
         totals.passed,
-        totals.failed,
-        totals.skipped_errors
+        totals.failed
     );
     Ok(complete == groups.len())
 }
@@ -206,14 +208,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn harness_counts_mismatches_and_skipped_errors() {
-        let Report { counts, details } =
-            run_group("(test 42 42) (test 42 43) (test-error (error \"expected\"))").unwrap();
+    fn harness_distinguishes_signaled_errors_and_missed_assertions() {
+        let Report { counts, details } = run_group(
+            "(test 42 42) (test 42 43)
+             (test-error (error \"expected\")) (test-error 42)
+             (test-error \"typed\" error-object? (car '()))
+             (test-error \"wrong type\" string? (error \"expected\"))",
+        )
+        .unwrap();
         assert!(details.is_none());
-        assert_eq!(
-            (counts.passed, counts.failed, counts.skipped_errors),
-            (1, 1, 1)
-        );
+        assert_eq!((counts.passed, counts.failed), (3, 3));
     }
 
     #[test]

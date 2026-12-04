@@ -8,7 +8,7 @@ use crate::{
 macro_rules! primitives {
     ($($variant:ident => $name:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum Primitive { $($variant),+ }
+        pub enum Primitive { $($variant,)+ ParameterBody }
 
         impl Primitive {
             pub(crate) const BINDINGS: &'static [(&'static str, Self)] = &[
@@ -49,6 +49,10 @@ primitives! {
     Eq => "eq?", Eqv => "eqv?", Equal => "equal?", Procedure => "procedure?", Apply => "apply",
     CallCc => "call-with-current-continuation",
     Values => "values", CallWithValues => "call-with-values",
+    DynamicWind => "dynamic-wind", MakeParameter => "make-parameter",
+    WithExceptionHandler => "with-exception-handler", Raise => "raise",
+    RaiseContinuable => "raise-continuable", IsCondition => "error-object?",
+    ConditionMessage => "error-object-message", ConditionIrritants => "error-object-irritants",
     StringLength => "string-length", StringRef => "string-ref", StringAppend => "string-append",
     StringToSymbol => "string->symbol", SymbolToString => "symbol->string",
     RaiseError => "error",
@@ -377,7 +381,8 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
                     Ok(Object::Closure(..)
                         | Object::Host(_)
                         | Object::HostI32(_)
-                        | Object::Continuation(_))
+                        | Object::Continuation(_)
+                        | Object::Parameter(_))
                 ),
         ),
         StringLength => Value::Integer(text(vm, a)?.chars().count() as i64),
@@ -391,7 +396,17 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
             _ => return Err(Error::new("expected a symbol")),
         },
         Append => a,
-        RaiseError => return Err(Error::new(vm.write(a)?)),
+        IsCondition => Value::Boolean(matches!(vm.object(a), Ok(Object::Condition(..)))),
+        ConditionMessage | ConditionIrritants => {
+            let Ok(Object::Condition(message, irritants)) = vm.object(a) else {
+                return Err(Error::new("expected an error object"));
+            };
+            if p == ConditionMessage {
+                *message
+            } else {
+                *irritants
+            }
+        }
         _ => return Err(arity()),
     })
 }
@@ -448,7 +463,6 @@ pub(crate) fn binary(vm: &mut Engine, p: Primitive, a: Value, b: Value) -> Resul
                 .into_iter()
                 .rfold(b, |tail, value| vm.cons(value, tail))
         }
-        RaiseError => return Err(Error::new(format!("{} {}", vm.write(a)?, vm.write(b)?))),
         _ => return nonnumeric_order(vm, p, &[a, b]),
     })
 }
@@ -513,7 +527,6 @@ pub(crate) fn apply(vm: &mut Engine, p: Primitive, args: &[Value]) -> Result<Val
             }
             Ok(vm.allocate(Object::Text(joined)))
         }
-        RaiseError if !args.is_empty() => Err(Error::new(vm.write(args[0])?)),
         _ => nonnumeric_order(vm, p, args),
     }
 }

@@ -1,3 +1,4 @@
+pub(crate) mod dynamic;
 pub(crate) mod typed;
 
 use crate::libraries::{Binding, Entry, Libraries, TOP_LEVEL};
@@ -11,6 +12,7 @@ use crate::{
     primitives::{self, Primitive},
     reader,
 };
+use dynamic::{Builtin, Cursor, Effect};
 
 pub(crate) type Reg = u16;
 pub(crate) type Index = u32;
@@ -84,6 +86,7 @@ pub(crate) enum Op {
     Tail(Reg, Reg, Reg),
     TailValues(Reg, Reg),
     Return(Reg),
+    Dynamic(dynamic::Instruction),
 }
 
 pub(crate) struct Function {
@@ -108,8 +111,13 @@ pub(crate) enum Object {
     Host(Box<Host>),
     HostI32(fn(i32, i32) -> i32),
     Cell(Value),
-    Continuation(Continuation),
+    // A continuation's frame snapshot should not widen every heap slot.
+    Continuation(Box<Continuation>),
     Values(Box<[Value]>),
+    Scope(dynamic::Scope),
+    Parameter(dynamic::Parameter),
+    Transfer(dynamic::Transfer),
+    Condition(Value, Value),
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +134,7 @@ pub(crate) struct Continuation {
     registers: Vec<Value>,
     current: Frame,
     destination: Option<Reg>,
+    scope: Cursor,
 }
 
 static NEXT_OWNER: AtomicU32 = AtomicU32::new(1);
@@ -151,6 +160,7 @@ pub struct Engine {
     heap_escaped: bool,
     call_cc_entry: Option<Index>,
     call_values_entry: Option<Index>,
+    dynamic: dynamic::State,
 }
 
 impl Default for Engine {
@@ -181,6 +191,7 @@ impl Engine {
             heap_escaped: false,
             call_cc_entry: None,
             call_values_entry: None,
+            dynamic: dynamic::State::default(),
         }
     }
 
@@ -198,6 +209,7 @@ impl Engine {
         let mut pending = Vec::from(values);
         pending.extend(procedures.iter().map(|procedure| procedure.0));
         pending.extend(self.global_values.iter().flatten().copied());
+        pending.extend(self.dynamic.current.map(Value::Object));
         pending.extend(self.symbols.values().copied());
         pending.extend(
             self.functions
@@ -228,8 +240,23 @@ impl Engine {
                 Object::Vector(values, _) => pending.extend(values),
                 Object::Closure(_, captures) => pending.extend(captures),
                 Object::Cell(value) => pending.push(*value),
-                Object::Continuation(continuation) => pending.extend(&continuation.registers),
+                Object::Continuation(continuation) => {
+                    pending.extend(&continuation.registers);
+                    pending.extend(continuation.scope.map(Value::Object));
+                    pending.extend(continuation.current.closure.map(Value::Object));
+                    pending.extend(
+                        continuation
+                            .frames
+                            .iter()
+                            .filter_map(|frame| frame.closure)
+                            .map(Value::Object),
+                    );
+                }
                 Object::Values(values) => pending.extend(values),
+                Object::Scope(scope) => scope.trace(&mut pending),
+                Object::Parameter(parameter) => parameter.trace(&mut pending),
+                Object::Transfer(transfer) => transfer.trace(&mut pending),
+                Object::Condition(message, irritants) => pending.extend([*message, *irritants]),
                 _ => {}
             }
         }
@@ -317,9 +344,10 @@ impl Engine {
                         .scalar
                         .then_some(*function),
                 )),
-                Object::Host(_) | Object::HostI32(_) | Object::Continuation(_) => {
-                    Ok(Procedure(value, None))
-                }
+                Object::Host(_)
+                | Object::HostI32(_)
+                | Object::Continuation(_)
+                | Object::Parameter(_) => Ok(Procedure(value, None)),
                 _ => Err(Error::new("expected a procedure")),
             },
             _ => Err(Error::new("expected a procedure")),
@@ -377,11 +405,26 @@ impl Engine {
                 self.run(function, slots, None)
             }
             Callee::Primitive(p) => primitives::apply(self, p, inputs),
+            Callee::Builtin(builtin) => {
+                let mut args = inputs.to_vec();
+                let function = self.prepare_builtin(builtin, &mut args)?;
+                let slots = self.initialize(function, &args, 0)?;
+                self.run(function, slots, None)
+            }
             Callee::Continuation(object) => {
                 let value = self.pack_values(inputs);
-                let (frame, destination) = self.restore(object);
-                self.resume(frame, destination, value)
+                if self.same_context(object) {
+                    match self.restore_value(object, value) {
+                        Some(frame) => self.resume(frame),
+                        None => Ok(value),
+                    }
+                } else {
+                    let (frame, slots) = self.start_transfer(Some(object), value)?;
+                    let mut fuel = self.instruction_limit.unwrap_or(u64::MAX);
+                    self.execute_frame(frame, slots, &mut fuel)
+                }
             }
+            Callee::Parameter(parameter) => self.read_parameter(parameter, inputs),
             Callee::Host(index) => {
                 self.heap_escaped = true;
                 let Object::Host(host) = &self.objects[index as usize] else {
@@ -613,6 +656,7 @@ impl Engine {
                     Object::Text(s) => write!(out, "{s:?}").unwrap(),
                     Object::Symbol(s) => out.push_str(s),
                     Object::Values(_) => out.push_str("#<multiple values>"),
+                    Object::Condition(..) => out.push_str("#<error-object>"),
                     _ => out.push_str("#<procedure>"),
                 }
             }
@@ -733,7 +777,7 @@ impl Engine {
 
     fn callee(&self, value: Value) -> Result<Callee> {
         if let Value::Primitive(p) = value {
-            return Ok(Callee::Primitive(p));
+            return Ok(Builtin::find(p).map_or(Callee::Primitive(p), Callee::Builtin));
         }
         let index = self
             .object_index(value)
@@ -746,7 +790,8 @@ impl Engine {
             Object::Closure(function, _) => Ok(Callee::Scheme(*function, index)),
             Object::Host(_) => Ok(Callee::Host(index)),
             Object::HostI32(host) => Ok(Callee::HostI32(*host)),
-            Object::Continuation(_) => Ok(Callee::Continuation(index)),
+            Object::Continuation(_) => Ok(Callee::Continuation(self.closure_reference(index))),
+            Object::Parameter(_) => Ok(Callee::Parameter(index)),
             _ => Err(Error::new("expected a procedure")),
         }
     }
@@ -786,39 +831,36 @@ impl Engine {
                 self.capture(active.base + usize::from(local));
             }
         }
-        self.allocate(Object::Continuation(Continuation {
+        self.allocate(Object::Continuation(Box::new(Continuation {
             frames: self.frames.clone(),
             registers: self.registers.clone(),
             current: frame,
             destination,
-        }))
+            scope: self.dynamic.current,
+        })))
     }
 
-    fn restore(&mut self, index: Index) -> (Frame, Option<Reg>) {
-        let Object::Continuation(continuation) = &self.objects[index as usize] else {
+    fn restore_value(&mut self, reference: ObjectRef, value: Value) -> Option<Frame> {
+        let Object::Continuation(continuation) = &self.objects[reference.index as usize] else {
             unreachable!()
         };
         self.frames.clone_from(&continuation.frames);
         self.registers.clone_from(&continuation.registers);
-        (continuation.current, continuation.destination)
-    }
-
-    fn resume(&mut self, frame: Frame, destination: Option<Reg>, value: Value) -> Result<Value> {
-        let frame = match destination {
+        debug_assert_eq!(self.dynamic.current, continuation.scope);
+        let frame = continuation.current;
+        match continuation.destination {
             Some(dest) => {
                 self.registers[frame.base + usize::from(dest)] = value;
-                frame
+                Some(frame)
             }
-            None => match self.unwind(frame, value) {
-                Some(parent) => parent,
-                None => return Ok(value),
-            },
-        };
+            None => self.unwind(frame, value),
+        }
+    }
+
+    fn resume(&mut self, frame: Frame) -> Result<Value> {
         let slots = usize::from(self.functions[frame.function as usize].slots);
         let mut fuel = self.instruction_limit.unwrap_or(u64::MAX);
-        let result = self.dispatch(frame, slots, &mut fuel);
-        self.registers.clear();
-        result
+        self.execute_frame(frame, slots, &mut fuel)
     }
 
     fn unwind(&mut self, frame: Frame, value: Value) -> Option<Frame> {
@@ -936,9 +978,30 @@ impl Engine {
             base: 0,
             return_to: 0,
         };
-        let result = self.dispatch(frame, slots, fuel);
+        self.execute_frame(frame, slots, fuel)
+    }
+
+    fn execute_frame(
+        &mut self,
+        mut frame: Frame,
+        mut slots: usize,
+        fuel: &mut u64,
+    ) -> Result<Value> {
+        let result = loop {
+            match self.dispatch(frame, slots, fuel) {
+                Err(error) if self.dynamic.current.is_some() && *fuel != 0 => {
+                    match self.raise_runtime_error(&error) {
+                        Ok(entry) => (frame, slots) = entry,
+                        Err(error) => break Err(error),
+                    }
+                }
+                result => break result,
+            }
+        };
         // Registers can contain cells, so a new call always starts with clean slots.
         self.registers.clear();
+        self.frames.clear();
+        self.dynamic.current = None;
         result
     }
 
@@ -1249,6 +1312,22 @@ impl Engine {
                         self.operand(base, value),
                     )?;
                 }
+                Op::Dynamic(instruction) => {
+                    match self.dynamic_instruction(instruction, base)? {
+                        Effect::Continue => {}
+                        Effect::Uncaught(value) => {
+                            (frame, slots) = self.start_transfer(None, value)?;
+                        }
+                        Effect::Restore(target, value) => {
+                            let Some(restored) = self.restore_value(target, value) else {
+                                return Ok(value);
+                            };
+                            frame = restored;
+                            slots = usize::from(self.functions[frame.function as usize].slots);
+                        }
+                    }
+                    continue;
+                }
             }
             let result = match op {
                 Op::Call(..) | Op::Tail(..) | Op::TailValues(..) => {
@@ -1307,11 +1386,16 @@ impl Engine {
                         {
                             self.call_scalar(function, inputs)?
                         }
-                        Callee::Scheme(..) | Callee::Primitive(Primitive::CallWithValues) => {
+                        Callee::Scheme(..)
+                        | Callee::Primitive(Primitive::CallWithValues)
+                        | Callee::Builtin(_) => {
                             args.clear();
                             args.extend_from_slice(inputs);
                             let (function, object) = match callee {
                                 Callee::Scheme(function, object) => (function, Some(object)),
+                                Callee::Builtin(builtin) => {
+                                    (self.prepare_builtin(builtin, &mut args)?, None)
+                                }
                                 _ => (self.call_values_function(), None),
                             };
                             let (base, return_to) = if let Some(out) = dest {
@@ -1353,20 +1437,18 @@ impl Engine {
                             args.clear();
                             args.extend_from_slice(inputs);
                             let value = self.pack_values(&args);
-                            let (current, destination) = self.restore(object);
-                            frame = match destination {
-                                Some(out) => {
-                                    self.registers[current.base + usize::from(out)] = value;
-                                    current
-                                }
-                                None => match self.unwind(current, value) {
-                                    Some(caller) => caller,
-                                    None => return Ok(value),
-                                },
-                            };
-                            slots = usize::from(self.functions[frame.function as usize].slots);
+                            if self.same_context(object) {
+                                let Some(restored) = self.restore_value(object, value) else {
+                                    return Ok(value);
+                                };
+                                frame = restored;
+                                slots = usize::from(self.functions[frame.function as usize].slots);
+                            } else {
+                                (frame, slots) = self.start_transfer(Some(object), value)?;
+                            }
                             continue;
                         }
+                        Callee::Parameter(parameter) => self.read_parameter(parameter, inputs)?,
                     };
                     drop(applied);
                     if let Some(out) = dest {
@@ -1393,7 +1475,9 @@ enum Callee {
     Host(Index),
     HostI32(fn(i32, i32) -> i32),
     Primitive(Primitive),
-    Continuation(Index),
+    Builtin(Builtin),
+    Continuation(ObjectRef),
+    Parameter(Index),
 }
 
 fn invoke_i32(host: fn(i32, i32) -> i32, args: &[Value]) -> Result<Value> {
