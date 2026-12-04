@@ -15,6 +15,7 @@ use std::{
 
 use crate::{
     Error, Result, compiler,
+    macros::identifier_key,
     primitives::{self, Primitive},
     reader,
 };
@@ -351,10 +352,11 @@ impl Engine {
 
     /// Resolve a callable binding once for subsequent calls.
     pub fn procedure(&self, name: &str) -> Result<Procedure> {
+        let key = identifier_key(name);
         let value = match self
             .libraries
             .environment(TOP_LEVEL)
-            .get(name)
+            .get(key.as_ref())
             .map(|entry| entry.binding)
         {
             Some(Binding::Variable(index)) => self.global(index)?,
@@ -631,17 +633,18 @@ impl Engine {
     }
 
     fn host_slot(&mut self, name: &str) -> Index {
+        let name = identifier_key(name);
         if let Some(Entry {
             binding: Binding::Variable(slot),
             imported: false,
-        }) = self.libraries.environment(TOP_LEVEL).get(name)
+        }) = self.libraries.environment(TOP_LEVEL).get(name.as_ref())
         {
             return *slot;
         }
         let slot = self.allocate_global(None);
         self.libraries
             .environment_mut(TOP_LEVEL)
-            .insert(name.to_owned(), Entry::owned(Binding::Variable(slot)));
+            .insert(name.into_owned(), Entry::owned(Binding::Variable(slot)));
         slot
     }
 

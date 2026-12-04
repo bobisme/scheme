@@ -9,7 +9,7 @@ use std::{
 use crate::{
     Error, Result,
     libraries::{Binding, Entry, Namespace, TOP_LEVEL, implicit},
-    macros::{Mark, Transformer, spelling},
+    macros::{Mark, Transformer, identifier_key, spelling},
     primitives::Primitive,
     reader::{self, Datum, Label},
     vm::{
@@ -564,7 +564,7 @@ impl Compiler<'_> {
                         spelling(name)
                     )));
                 }
-                let slot = self.define_global(namespace, spelling(name))?;
+                let slot = self.define_global(namespace, &identifier_key(spelling(name)))?;
                 self.emit(Op::Global(out, slot));
             }
         }

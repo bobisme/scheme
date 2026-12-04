@@ -2,6 +2,7 @@
 
 //! An embeddable Scheme bytecode runtime.
 
+mod casefold;
 mod compiler;
 mod libraries;
 mod macros;

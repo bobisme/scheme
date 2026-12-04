@@ -79,6 +79,9 @@ file operations. Its `(scheme base)`
 provides `file-error?`, which returns `#f` for the conditions it generates.
 Malformed datum input through `read` produces a condition recognized by
 `read-error?`.
+Source loading and `read` share reader directives, character names, and
+string escapes. `#!fold-case` uses Unicode 17.0 case folding for unquoted
+identifiers. The folding data is covered by [the Unicode license](LICENSE-UNICODE).
 
 Full R7RS-small conformance remains open. In particular, the runtime needs the
 remaining library declarations and source resolution, standard library

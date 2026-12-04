@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use crate::{Error, Result, libraries::Namespace, reader::Datum};
 
@@ -45,7 +48,21 @@ pub(crate) fn spelling(mut name: &str) -> &str {
     while let Some((_, original)) = Mark::split(name) {
         name = original;
     }
-    name
+    if name.starts_with("\0\0") {
+        &name[1..]
+    } else {
+        name
+    }
+}
+
+pub(crate) fn identifier_key(name: &str) -> Cow<'_, str> {
+    if name.starts_with('\0') {
+        // Marks start with NUL followed by a decimal namespace. Double a
+        // leading NUL in source names to keep them distinct from marked names.
+        Cow::Owned(format!("\0{name}"))
+    } else {
+        Cow::Borrowed(name)
+    }
 }
 
 impl Transformer {

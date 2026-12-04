@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use crate::{Error, Result};
+use crate::{Error, Result, casefold, macros::identifier_key};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Datum {
@@ -251,7 +251,7 @@ impl Reader<'_> {
         if self.eat("#(") {
             return self.list(depth, true);
         }
-        if self.eat("#u8(") {
+        if self.eat("#u8(") || self.eat("#U8(") {
             return self.bytevector(depth);
         }
         if let Some(datum) = self.label(depth)? {
@@ -262,27 +262,14 @@ impl Reader<'_> {
         }
         if self.eat("|") {
             let name = self.escaped('|')?;
-            if name.contains('\0') {
-                return Err(Error::new("NUL in identifier"));
-            }
+            let name = match identifier_key(&name) {
+                std::borrow::Cow::Owned(escaped) => escaped,
+                std::borrow::Cow::Borrowed(_) => name,
+            };
             return Ok(Datum::Name(name));
         }
         if self.eat("#\\") {
-            let first = self.next().ok_or_else(|| Error::new("missing character"))?;
-            if delimiter(first) {
-                return Ok(Datum::Char(first));
-            }
-            let tail = self.token();
-            return match (first, tail) {
-                (c, "") => Ok(Datum::Char(c)),
-                ('s', "pace") => Ok(Datum::Char(' ')),
-                ('n', "ewline") => Ok(Datum::Char('\n')),
-                ('t', "ab") => Ok(Datum::Char('\t')),
-                ('r', "eturn") => Ok(Datum::Char('\r')),
-                ('n', "ull") => Ok(Datum::Char('\0')),
-                ('x', hex) => Ok(Datum::Char(hex_character(hex)?)),
-                _ => Err(Error::new("unknown character name")),
-            };
+            return self.character().map(Datum::Char);
         }
         let fold_case = self.fold_case;
         let token = self.token();
@@ -291,11 +278,17 @@ impl Reader<'_> {
         }
         match token {
             "" | "." => Err(Error::new("expected a datum")),
-            "#t" | "#true" | "#T" => Ok(Datum::Bool(true)),
-            "#f" | "#false" | "#F" => Ok(Datum::Bool(false)),
-            "+inf.0" => Ok(Datum::Float(f64::INFINITY)),
-            "-inf.0" => Ok(Datum::Float(f64::NEG_INFINITY)),
-            "+nan.0" | "-nan.0" => Ok(Datum::Float(f64::NAN)),
+            _ if token.eq_ignore_ascii_case("#t") || token.eq_ignore_ascii_case("#true") => {
+                Ok(Datum::Bool(true))
+            }
+            _ if token.eq_ignore_ascii_case("#f") || token.eq_ignore_ascii_case("#false") => {
+                Ok(Datum::Bool(false))
+            }
+            _ if token.eq_ignore_ascii_case("+inf.0") => Ok(Datum::Float(f64::INFINITY)),
+            _ if token.eq_ignore_ascii_case("-inf.0") => Ok(Datum::Float(f64::NEG_INFINITY)),
+            _ if token.eq_ignore_ascii_case("+nan.0") || token.eq_ignore_ascii_case("-nan.0") => {
+                Ok(Datum::Float(f64::NAN))
+            }
             _ => {
                 if let Ok(value) = token.parse() {
                     return Ok(Datum::Int(value));
@@ -334,12 +327,51 @@ impl Reader<'_> {
                 if token.starts_with('#') {
                     return Err(Error::new("unsupported reader syntax"));
                 }
+                if token.eq_ignore_ascii_case("+i") || token.eq_ignore_ascii_case("-i") {
+                    return Err(Error::new("unsupported number"));
+                }
                 Ok(Datum::Name(if fold_case {
-                    token.to_lowercase()
+                    casefold::fold(token)
                 } else {
                     token.into()
                 }))
             }
+        }
+    }
+
+    fn character(&mut self) -> Result<char> {
+        let source = self.rest;
+        let first = self.next().ok_or_else(|| Error::new("missing character"))?;
+        if delimiter(first) {
+            return Ok(first);
+        }
+        let fold_case = self.fold_case;
+        let tail = self.token();
+        if tail.is_empty() {
+            return Ok(first);
+        }
+        if matches!(first, 'x' | 'X') {
+            return hex_character(tail);
+        }
+        let name = &source[..first.len_utf8() + tail.len()];
+        let folded;
+        let name = if fold_case {
+            folded = casefold::fold(name);
+            &folded
+        } else {
+            name
+        };
+        match name {
+            "alarm" => Ok('\x07'),
+            "backspace" => Ok('\x08'),
+            "delete" => Ok('\x7f'),
+            "escape" => Ok('\x1b'),
+            "newline" => Ok('\n'),
+            "null" => Ok('\0'),
+            "return" => Ok('\r'),
+            "space" => Ok(' '),
+            "tab" => Ok('\t'),
+            _ => Err(Error::new("unknown character name")),
         }
     }
 
@@ -446,6 +478,10 @@ impl Reader<'_> {
                 Some('n') => '\n',
                 Some('r') => '\r',
                 Some(c @ ('\\' | '|' | '"')) => c,
+                Some(c @ (' ' | '\t' | '\r' | '\n')) if terminator == '"' => {
+                    self.continue_string(c)?;
+                    continue;
+                }
                 Some('x') => {
                     let (hex, rest) = self
                         .rest
@@ -460,9 +496,30 @@ impl Reader<'_> {
         }
         Err(Error::new("unterminated string or identifier"))
     }
+
+    fn continue_string(&mut self, first: char) -> Result<()> {
+        let line_break = if matches!(first, ' ' | '\t') {
+            self.rest = self.rest.trim_start_matches([' ', '\t']);
+            self.next()
+        } else {
+            Some(first)
+        };
+        match line_break {
+            Some('\r') => {
+                self.eat("\n");
+            }
+            Some('\n') => {}
+            _ => return Err(Error::new("expected a line ending in string continuation")),
+        }
+        self.rest = self.rest.trim_start_matches([' ', '\t']);
+        Ok(())
+    }
 }
 
 fn hex_character(hex: &str) -> Result<char> {
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::new("invalid hex escape"));
+    }
     u32::from_str_radix(hex, 16)
         .ok()
         .and_then(char::from_u32)

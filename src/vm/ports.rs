@@ -478,9 +478,15 @@ pub(super) fn write_escaped(out: &mut String, value: &str, delimiter: char) {
 }
 
 pub(super) fn write_symbol(out: &mut String, value: &str) {
+    let numeric_prefix = value.get(..6).is_some_and(|prefix| {
+        ["+inf.0", "-inf.0", "+nan.0", "-nan.0"]
+            .iter()
+            .any(|number| prefix.eq_ignore_ascii_case(number))
+    });
     if value
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"!$%&*/:<=>?^_~+-.@".contains(&b))
+        && !numeric_prefix
         && matches!(reader::read_next(value, false), Ok((Some(Datum::Name(ref name)), _, _)) if name == value)
     {
         out.push_str(value);
