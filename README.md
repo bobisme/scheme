@@ -55,9 +55,13 @@ extents, `parameterize` bindings, and `with-exception-handler` scopes. Scheme
 exceptions can be raised with `raise`, `raise-continuable`, or `error` and
 handled with `guard`. Hygienic `syntax-rules` transformers support nested
 ellipses, `let-syntax`, `letrec-syntax`, and internal `define-syntax`.
-Libraries can import and export top-level macros.
+Use `syntax-error` to report invalid forms during expansion. `do` uses tail
+calls to iterate with fresh bindings. Libraries can import and export
+top-level macros.
 The implemented `(scheme base)` bindings are also available in the initial
 embedding environment. `(scheme cxr)` exposes the implemented `caddr` and `cadddr`.
+`(scheme case-lambda)` provides arity-based procedure clauses with fixed and
+rest arguments.
 
 Full R7RS-small conformance remains open. In particular, the runtime needs the
 remaining library declarations and source resolution, standard libraries,

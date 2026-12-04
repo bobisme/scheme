@@ -39,6 +39,111 @@ fn evaluate(source: &str) -> Value {
 }
 
 #[test]
+fn do_steps_use_the_old_bindings_and_create_fresh_locations() -> scheme::Result<()> {
+    let mut vm = Engine::new();
+    let value = vm.eval(
+        "(let ((x 4) (saved '()) (if #f) (begin #f) (do-loop #f))
+           (do ((x x y) (y 9 x) (i 0 (+ i 1)) (total 1))
+               ((= i 3) (list x y total ((car saved)) ((cadr saved)) ((caddr saved))))
+             (set! total (+ total 4))
+             (set! saved (cons (lambda () total) saved))))",
+    )?;
+    assert_eq!(vm.write(value)?, "(9 4 13 13 9 5)");
+    assert_eq!(vm.eval("(do () (#t))")?, Value::Unspecified);
+    assert_eq!(
+        vm.eval("(do ((i 0 (+ i 1))) ((= i 100000) i))")?,
+        Value::Integer(100000)
+    );
+    assert!(vm.eval("(do ((i 0) (i 1)) (#t i))").is_err());
+    assert!(vm.eval("(do ((i 0 1 2)) (#t i))").is_err());
+    Ok(())
+}
+
+#[test]
+fn case_lambda_selects_the_first_matching_clause_across_calls() -> scheme::Result<()> {
+    let mut vm = Engine::new();
+    let value = vm.eval(
+        "(import (prefix (scheme case-lambda) arity:))
+         (define choose
+           (let ((state 40))
+             (arity:case-lambda
+               (() state)
+               ((delta) (set! state (+ state delta)) state)
+               ((x y . more) (list state x y more)))))
+         (define first
+           (arity:case-lambda
+             ((x . rest) 'earlier)
+             ((x y) 'later)))
+         (list (procedure? choose) (choose) (apply choose '(2))
+               (call-with-values (lambda () (values 8 9 10)) choose)
+               (first 1 2))",
+    )?;
+    assert_eq!(vm.write(value)?, "(#t 40 42 (42 8 9 (10)) earlier)");
+    let choose = vm.procedure("choose")?;
+    vm.eval("(set! choose #f)")?;
+    vm.collect(&[], &[choose]);
+    assert_eq!(vm.call(choose, &[Value::Integer(3)])?, Value::Integer(45));
+    assert_eq!(vm.call(choose, &[])?, Value::Integer(45));
+
+    let value = vm.eval(
+        "(call-with-values
+           (lambda () (call/cc (arity:case-lambda (() #f) ((k) (k 7 8)))))
+           list)",
+    )?;
+    assert_eq!(vm.write(value)?, "(7 8)");
+    assert_eq!(
+        vm.eval(
+            "(define (run n) (next n 0))
+                 (define next (arity:case-lambda
+                   ((n) (run n))
+                   ((n count) (if (zero? n) count (next (- n 1) (+ count 1))))))
+                 (next 100000)"
+        )?,
+        Value::Integer(100000)
+    );
+    assert_eq!(
+        vm.eval(
+            "(with-exception-handler
+                  (arity:case-lambda ((condition) condition))
+                  (arity:case-lambda (() (raise-continuable 42))))"
+        )?,
+        Value::Integer(42)
+    );
+    let error = vm
+        .eval("((arity:case-lambda (() 1) ((x y) 2)) 'unmatched)")
+        .unwrap_err();
+    assert!(error.to_string().contains("wrong number of arguments"));
+    assert!(vm.eval("((arity:case-lambda))").is_err());
+    assert!(vm.eval("(arity:case-lambda ((x x) x))").is_err());
+    assert!(vm.eval("(arity:case-lambda ((x)))").is_err());
+    Ok(())
+}
+
+#[test]
+fn syntax_error_reports_macro_input_during_expansion() -> scheme::Result<()> {
+    let mut vm = Engine::new();
+    vm.eval(
+        "(import (rename (only (scheme base) syntax-error) (syntax-error reject)))
+             (define observed 0)",
+    )?;
+    let error = vm
+        .eval(
+            "(define-syntax expect-name
+                  (syntax-rules () ((_ data) (reject \"expected an identifier\" data))))
+               (set! observed 1)
+               (if #f (expect-name (set! observed 2)))",
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "syntax-error: expected an identifier (set! observed 2)"
+    );
+    assert_eq!(vm.eval("observed")?, Value::Integer(0));
+    assert!(vm.eval("(reject 42)").is_err());
+    Ok(())
+}
+
+#[test]
 fn closures_share_locations_and_tail_calls_reuse_frames() {
     assert_eq!(
         evaluate(

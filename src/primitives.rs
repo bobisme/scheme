@@ -374,17 +374,7 @@ pub(crate) fn unary(vm: &mut Engine, p: Primitive, a: Value) -> Result<Value> {
         VectorLength => Value::Integer(vector(vm, a)?.len() as i64),
         VectorToList => vm.list(vector(vm, a)?.to_vec().into_iter()),
         ListToVector => vm.allocate(Object::Vector(list_parts(vm, a)?, true)),
-        Procedure => Value::Boolean(
-            matches!(a, Value::Primitive(_))
-                || matches!(
-                    vm.object(a),
-                    Ok(Object::Closure(..)
-                        | Object::Host(_)
-                        | Object::HostI32(_)
-                        | Object::Continuation(_)
-                        | Object::Parameter(_))
-                ),
-        ),
+        Procedure => Value::Boolean(vm.is_callable(a)),
         StringLength => Value::Integer(text(vm, a)?.chars().count() as i64),
         StringAppend => vm.allocate(Object::Text(text(vm, a)?.to_owned())),
         StringToSymbol => {

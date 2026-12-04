@@ -96,6 +96,7 @@ base_syntax! {
     "define",
     "define-syntax",
     "define-values",
+    "do",
     "else",
     "guard",
     "if",
@@ -113,6 +114,7 @@ base_syntax! {
     "quasiquote",
     "quote",
     "set!",
+    "syntax-error",
     "syntax-rules",
     "unless",
     "unquote",
@@ -456,6 +458,12 @@ impl Engine {
                     ));
                 }
                 "cxr" => return Ok(Arc::new(primitives.collect())),
+                "case-lambda" => {
+                    return Ok(Arc::new(Exports::from([(
+                        "case-lambda".into(),
+                        Binding::Syntax("case-lambda"),
+                    )])));
+                }
                 _ => return Err(Error::new(format!("unknown library: {}", describe(name)))),
             }
         }

@@ -7,7 +7,7 @@ use std::{
 use scheme::{Engine, Error, Value};
 
 const HARNESS: &str = r#"
-(import (scheme base) (scheme cxr))
+(import (scheme base) (scheme cxr) (scheme case-lambda))
 (define (test-begin . args) #f)
 (define (test-end . args) #f)
 

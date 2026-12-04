@@ -87,6 +87,7 @@ pub(crate) enum Op {
     TailValues(Reg, Reg),
     Return(Reg),
     Dynamic(dynamic::Instruction),
+    CaseProcedure(Reg, Reg, Reg),
 }
 
 pub(crate) struct Function {
@@ -99,6 +100,13 @@ pub(crate) struct Function {
     pub(crate) continuation_cells: Vec<Reg>,
     pub(crate) typed: Option<typed::Candidate>,
     pub(crate) scalar: bool,
+}
+
+impl Function {
+    fn accepts(&self, count: usize) -> bool {
+        let arity = usize::from(self.arity);
+        count >= arity && (self.rest || count == arity)
+    }
 }
 
 pub(crate) enum Object {
@@ -118,6 +126,7 @@ pub(crate) enum Object {
     Parameter(dynamic::Parameter),
     Transfer(dynamic::Transfer),
     Condition(Value, Value),
+    CaseProcedure(Box<[Value]>),
 }
 
 #[derive(Clone, Copy)]
@@ -252,7 +261,7 @@ impl Engine {
                             .map(Value::Object),
                     );
                 }
-                Object::Values(values) => pending.extend(values),
+                Object::Values(values) | Object::CaseProcedure(values) => pending.extend(values),
                 Object::Scope(scope) => scope.trace(&mut pending),
                 Object::Parameter(parameter) => parameter.trace(&mut pending),
                 Object::Transfer(transfer) => transfer.trace(&mut pending),
@@ -347,7 +356,8 @@ impl Engine {
                 Object::Host(_)
                 | Object::HostI32(_)
                 | Object::Continuation(_)
-                | Object::Parameter(_) => Ok(Procedure(value, None)),
+                | Object::Parameter(_)
+                | Object::CaseProcedure(_) => Ok(Procedure(value, None)),
                 _ => Err(Error::new("expected a procedure")),
             },
             _ => Err(Error::new("expected a procedure")),
@@ -362,11 +372,11 @@ impl Engine {
             return self.call_scalar(function, args);
         }
         let mut applied = Vec::new();
-        let mut callee = self.callee(procedure.0)?;
+        let mut callee = self.callee(procedure.0, args.len())?;
         let mut inputs = args;
         while matches!(callee, Callee::Primitive(Primitive::Apply)) {
             let (target, expanded) = self.expand_apply(inputs)?;
-            callee = self.callee(target)?;
+            callee = self.callee(target, expanded.len())?;
             applied = expanded;
             inputs = &applied;
         }
@@ -775,7 +785,28 @@ impl Engine {
             .ok_or_else(|| Error::new("expired object"))
     }
 
-    fn callee(&self, value: Value) -> Result<Callee> {
+    pub(crate) fn is_callable(&self, value: Value) -> bool {
+        matches!(value, Value::Primitive(_))
+            || matches!(
+                self.object(value),
+                Ok(Object::Closure(..)
+                    | Object::CaseProcedure(_)
+                    | Object::Host(_)
+                    | Object::HostI32(_)
+                    | Object::Continuation(_)
+                    | Object::Parameter(_))
+            )
+    }
+
+    fn check_callable(&self, value: Value) -> Result<()> {
+        if self.is_callable(value) {
+            Ok(())
+        } else {
+            Err(Error::new("expected a procedure"))
+        }
+    }
+
+    fn callee(&self, value: Value, arity: usize) -> Result<Callee> {
         if let Value::Primitive(p) = value {
             return Ok(Builtin::find(p).map_or(Callee::Primitive(p), Callee::Builtin));
         }
@@ -792,8 +823,23 @@ impl Engine {
             Object::HostI32(host) => Ok(Callee::HostI32(*host)),
             Object::Continuation(_) => Ok(Callee::Continuation(self.closure_reference(index))),
             Object::Parameter(_) => Ok(Callee::Parameter(index)),
+            Object::CaseProcedure(clauses) => self.select_clause(clauses, arity),
             _ => Err(Error::new("expected a procedure")),
         }
+    }
+
+    #[inline(never)]
+    fn select_clause(&self, clauses: &[Value], arity: usize) -> Result<Callee> {
+        for &clause in clauses {
+            let index = self.object_index(clause)?;
+            let Object::Closure(function, _) = self.objects[index as usize] else {
+                unreachable!("case-lambda clauses are compiled as closures");
+            };
+            if self.functions[function as usize].accepts(arity) {
+                return Ok(Callee::Scheme(function, index));
+            }
+        }
+        Err(Error::new("case-lambda: wrong number of arguments"))
     }
 
     fn deref(&self, value: Value) -> Value {
@@ -875,7 +921,7 @@ impl Engine {
         let arity = definition.arity as usize;
         let slots = definition.slots as usize;
         let rest = definition.rest;
-        if args.len() < arity || (!rest && args.len() != arity) {
+        if !definition.accepts(args.len()) {
             return Err(Error::new("wrong number of arguments"));
         }
         self.registers.resize(base + slots, Value::Unspecified);
@@ -1259,6 +1305,11 @@ impl Engine {
                     self.registers[at(out)] =
                         self.allocate(Object::Closure(function, captures.into_boxed_slice()));
                 }
+                Op::CaseProcedure(out, first, count) => {
+                    let first = at(first);
+                    let clauses = self.registers[first..first + usize::from(count)].into();
+                    self.registers[at(out)] = self.allocate(Object::CaseProcedure(clauses));
+                }
                 Op::Tail(..) => {}
                 Op::Prim(out, p, first, count) => {
                     args.clear();
@@ -1359,20 +1410,20 @@ impl Engine {
                         }
                         _ => unreachable!(),
                     };
-                    let mut callee = self.callee(self.registers[at(callee)])?;
+                    let mut callee = self.callee(self.registers[at(callee)], inputs.len())?;
                     let mut applied = Vec::new();
                     loop {
                         match callee {
                             Callee::Primitive(Primitive::Apply) => {
                                 let (target, expanded) = self.expand_apply(inputs)?;
-                                callee = self.callee(target)?;
+                                callee = self.callee(target, expanded.len())?;
                                 applied = expanded;
                             }
                             Callee::Primitive(Primitive::CallCc) => {
                                 let [target] = inputs else {
                                     return Err(Error::new("call/cc expects one procedure"));
                                 };
-                                callee = self.callee(*target)?;
+                                callee = self.callee(*target, 1)?;
                                 applied = vec![self.continuation(frame, dest)];
                             }
                             _ => break,

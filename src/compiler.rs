@@ -862,6 +862,7 @@ impl Compiler<'_> {
                 };
                 self.lambda(params, body, out)?;
             }
+            Some("case-lambda") => self.case_lambda(args, out)?,
             Some("let" | "let*" | "letrec" | "letrec*") => {
                 self.let_form(keyword.unwrap(), args, out, tail)?;
             }
@@ -872,6 +873,8 @@ impl Compiler<'_> {
                 self.let_syntax(args, out, tail, keyword == Some("letrec-syntax"))?;
             }
             Some("parameterize") => self.parameterize(args, out, tail)?,
+            Some("do") => self.do_loop(args, out, tail)?,
+            Some("syntax-error") => return Err(self.syntax_error(args)),
             Some("and" | "or") => {
                 let mut exits = Vec::new();
                 if let Some((last, prefix)) = args.split_last() {
@@ -1002,6 +1005,77 @@ impl Compiler<'_> {
             }
         }
         Ok(())
+    }
+
+    fn case_lambda(&mut self, clauses: &[Datum], out: Reg) -> Result<()> {
+        let first = self.slots(clauses.len())?;
+        for (i, clause) in clauses.iter().enumerate() {
+            let [params, body @ ..] = clause.list()? else {
+                return Err(syntax("missing case-lambda formals"));
+            };
+            self.lambda(params, body, first + i as Reg)?;
+        }
+        self.emit(Op::CaseProcedure(out, first, clauses.len() as Reg));
+        Ok(())
+    }
+
+    fn do_loop(&mut self, args: &[Datum], out: Reg, tail: bool) -> Result<()> {
+        let [bindings, exit, commands @ ..] = args else {
+            return Err(syntax("do expects bindings and an exit clause"));
+        };
+        let [test, results @ ..] = exit.list()? else {
+            return Err(syntax("do needs an exit test"));
+        };
+        self.vm.syntax_mark += 1;
+        let mark = Mark {
+            namespace: CORE,
+            serial: self.vm.syntax_mark,
+        };
+        let loop_name = mark.name("do-loop");
+        let list = |items| Datum::List(items, None);
+        let mut initializers = Vec::new();
+        let mut recur = vec![loop_name.clone()];
+        for binding in bindings.list()? {
+            let (variable, initializer, step) = match binding.list()? {
+                [variable, initializer] => (variable, initializer, variable),
+                [variable, initializer, step] => (variable, initializer, step),
+                _ => {
+                    return Err(syntax(
+                        "do binding expects a variable, initializer, and optional step",
+                    ));
+                }
+            };
+            identifier(variable)?;
+            initializers.push(list(vec![variable.clone(), initializer.clone()]));
+            recur.push(step.clone());
+        }
+        let mut on_exit = vec![mark.name("begin")];
+        on_exit.extend_from_slice(results);
+        let mut on_continue = vec![mark.name("begin")];
+        on_continue.extend_from_slice(commands);
+        on_continue.push(list(recur));
+        let body = list(vec![
+            mark.name("if"),
+            test.clone(),
+            list(on_exit),
+            list(on_continue),
+        ]);
+        self.let_form("let", &[loop_name, list(initializers), body], out, tail)
+    }
+
+    fn syntax_error(&mut self, args: &[Datum]) -> Error {
+        let [Datum::Text(message), irritants @ ..] = args else {
+            return syntax("syntax-error expects a literal message string");
+        };
+        let mut diagnostic = format!("syntax-error: {message}");
+        for datum in irritants {
+            let value = self.literal(datum);
+            if let Ok(irritant) = self.vm.write(value) {
+                diagnostic.push(' ');
+                diagnostic.push_str(&irritant);
+            }
+        }
+        Error::new(diagnostic)
     }
 
     fn guard(&mut self, args: &[Datum], out: Reg, tail: bool) -> Result<()> {

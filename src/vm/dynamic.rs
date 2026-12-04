@@ -1,4 +1,4 @@
-use super::{Callee, Engine, Frame, Function, Index, Object, ObjectRef, Op, Reg, Value};
+use super::{Engine, Frame, Function, Index, Object, ObjectRef, Op, Reg, Value};
 use crate::{Error, Result, primitives::Primitive};
 
 pub(super) type Cursor = Option<ObjectRef>;
@@ -222,17 +222,17 @@ impl Engine {
         match builtin {
             Builtin::Wind if args.len() == 3 => {
                 for &thunk in args.iter() {
-                    self.callee(thunk)?;
+                    self.check_callable(thunk)?;
                 }
             }
             Builtin::WithHandler if args.len() == 2 => {
-                self.callee(args[0])?;
-                self.callee(args[1])?;
+                self.check_callable(args[0])?;
+                self.check_callable(args[1])?;
             }
             Builtin::MakeParameter => match args.as_slice() {
                 [_] => args.push(Value::Boolean(false)),
                 [_, converter] => {
-                    self.callee(*converter)?;
+                    self.check_callable(*converter)?;
                 }
                 _ => return Err(Error::new("make-parameter expects one or two arguments")),
             },
@@ -479,12 +479,9 @@ impl Engine {
                 }));
             }
             Instruction::Converter(out, parameter) => {
-                let index = match self.callee(self.registers[at(parameter)]) {
-                    Ok(Callee::Parameter(index)) => index,
-                    _ => return Err(Error::new("expected a parameter object")),
-                };
-                let Object::Parameter(parameter) = &self.objects[index as usize] else {
-                    unreachable!()
+                let Ok(Object::Parameter(parameter)) = self.object(self.registers[at(parameter)])
+                else {
+                    return Err(Error::new("expected a parameter object"));
                 };
                 self.registers[at(out)] = parameter.converter;
             }
